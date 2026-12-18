@@ -4,11 +4,11 @@ on:
   push:
     branches:
       - rust
+    tags:
+      - "rust-v*"
     paths:
       - "rust/**"
       - ".github/workflows/rust-release.yml"
-  tags:
-    - "rust-v*"
   workflow_dispatch:
 
 permissions:
