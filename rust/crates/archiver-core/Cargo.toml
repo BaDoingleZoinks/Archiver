@@ -1,0 +1,32 @@
+[package]
+name = "archiver-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+csv.workspace = true
+chrono.workspace = true
+regex.workspace = true
+unicode-normalization.workspace = true
+rust-ini.workspace = true
+urlencoding.workspace = true
+directories.workspace = true
+open.workspace = true
+sha2.workspace = true
+hex.workspace = true
+zip.workspace = true
+scraper.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+reqwest.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Power", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+wiremock.workspace = true
+tempfile.workspace = true

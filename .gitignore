@@ -49,3 +49,12 @@ publish_build.bat
 
 archive.txt
 test_archive_ledger.txt
+
+# Rust port build outputs and release bundles
+rust/target/
+rust/dist/
+local_builds/
+metadata_edits.txt
+*.pdb
+*.zip
+*.exe

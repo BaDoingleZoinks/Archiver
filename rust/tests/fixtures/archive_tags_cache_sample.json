@@ -1,0 +1,24 @@
+{
+  "yt-archive-abcdef-1234": {
+    "identifier": "yt-archive-abcdef-1234",
+    "video_id": "AbCdEf_1234",
+    "title": "Línea Roca — Plaza Constitución",
+    "tags": ["Argentina", "Buenos Aires", "Placeholder"],
+    "language": "spa",
+    "date": "2026-01-15 10:05:00",
+    "source": "app",
+    "ledger": "Main Archive",
+    "creator": "Estación Sur",
+    "last_updated": "2026-01-15 10:05:00"
+  },
+  "legacy-item-001": {
+    "identifier": "legacy-item-001",
+    "video_id": "",
+    "title": "España Renfe 1995",
+    "tags": ["Spain", "Trains"],
+    "language": ["spa"],
+    "date": "2022-05-01 09:00:00",
+    "source": "legacy",
+    "creator": "Archivo Ibérico"
+  }
+}

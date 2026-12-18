@@ -1,0 +1,23 @@
+[package]
+name = "archiver-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "TheArchiver"
+path = "src/main.rs"
+
+[dependencies]
+archiver-core = { path = "../archiver-core" }
+eframe.workspace = true
+egui.workspace = true
+egui_extras.workspace = true
+rfd.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+chrono.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"

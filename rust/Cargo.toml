@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/archiver-core",
+    "crates/archiver-gui",
+]
+
+[workspace.package]
+version = "2.2.1"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+csv = "1.4"
+chrono = { version = "0.4", features = ["serde"] }
+regex = "1.13"
+unicode-normalization = "0.1"
+rust-ini = "0.21"
+urlencoding = "2.1"
+directories = "6.0"
+open = "5.4"
+sha2 = "0.11"
+hex = "0.4"
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+scraper = "0.29"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "process", "sync", "time", "fs", "io-util"] }
+tokio-util = "0.7"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "charset", "http2", "system-proxy", "json", "form", "query", "stream", "gzip", "deflate"] }
+eframe = "0.38"
+egui = "0.38"
+egui_extras = "0.38"
+rfd = "0.18"
+wiremock = "0.6"
+tempfile = "3.27"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

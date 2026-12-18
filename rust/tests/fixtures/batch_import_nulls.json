@@ -1,0 +1,19 @@
+[
+  {
+    "ID": "yt-archive-abcdef-1234",
+    "Title": "Línea Roca — Plaza Constitución (Remastered)",
+    "Language": null,
+    "Tags": "Argentina, Línea Roca, Plaza Constitución"
+  },
+  {
+    "identifier": "legacy-item-001",
+    "title": null,
+    "language": 123,
+    "tags": ["España", "Renfe"]
+  },
+  {
+    "identifier": "unknown-remote-999",
+    "title": "Should be skipped",
+    "tags": "Foo"
+  }
+]

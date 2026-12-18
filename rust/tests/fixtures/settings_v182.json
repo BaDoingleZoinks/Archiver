@@ -1,0 +1,32 @@
+{
+    "github_repo": "BaDoingleZoinks/Archiver",
+    "ia_uploader_email": "tester@example.com",
+    "ledger_name": "Main Archive",
+    "ledger_file": "archive.txt",
+    "ledger_presets": {
+        "Main Archive": "archive.txt",
+        "Trains Archive": "trains_archive.txt"
+    },
+    "url": "Sample Playlist (https://www.youtube.com/playlist?list=PL12345)",
+    "url_presets": [
+        "Sample Playlist (https://www.youtube.com/playlist?list=PL12345)"
+    ],
+    "tags": "Argentina, Buenos Aires, Trenes Argentinos",
+    "tags_presets": [
+        "Argentina, Buenos Aires, Trenes Argentinos",
+        "Europe, Trains, Railways"
+    ],
+    "max_resolution": "1080p (Recommended)",
+    "language": "Spanish (spa)",
+    "cookies_browser": "",
+    "download_dir": "C:\\Temp\\ArchiveTest",
+    "keep_files": false,
+    "prevent_sleep": true,
+    "delay": 20,
+    "dark_mode": true,
+    "reverse_playlist": false,
+    "spn_screenshot": true,
+    "spn_outlinks": false,
+    "spn_personal": true,
+    "spn_delay": 10
+}
