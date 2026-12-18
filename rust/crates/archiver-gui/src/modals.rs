@@ -324,6 +324,7 @@ impl ArchiverApp {
         let mut close = false;
         let mut save_repo = false;
         let mut fetch_now = false;
+        let mut branch_changed = false;
         let mut apply_target: Option<archiver_core::updater::UpdateTarget> = None;
         let mut rollback_now = false;
 
@@ -353,6 +354,42 @@ impl ArchiverApp {
                             egui::TextEdit::singleline(&mut self.updater.repo_input),
                         );
                     });
+                });
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Update Branch:");
+                    let prev_branch = self.updater.branch_input.clone();
+                    let cur_label = self.updater.branch_input.clone();
+                    egui::ComboBox::from_id_salt("updater_branch_dd")
+                        .selected_text(cur_label)
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            let mut options = self.updater.branches.clone();
+                            if !options.iter().any(|b| b == "rust") {
+                                options.insert(0, "rust".to_string());
+                            }
+                            for b in options {
+                                let label = if b == "rust" {
+                                    "rust (Rust App)".to_string()
+                                } else if b == "main" {
+                                    "main (Python App)".to_string()
+                                } else {
+                                    b.clone()
+                                };
+                                ui.selectable_value(&mut self.updater.branch_input, b, label);
+                            }
+                        });
+                    if self.updater.branch_input != prev_branch {
+                        branch_changed = true;
+                    }
+                    let hint = if self.updater.branch_input == "rust" {
+                        "Recommended for this Rust build"
+                    } else if self.updater.branch_input == "main" {
+                        "Python branch (no Rust binaries)"
+                    } else {
+                        "Custom branch"
+                    };
+                    ui.label(RichText::new(hint).small().color(Color32::GRAY));
                 });
             });
 
@@ -489,9 +526,15 @@ impl ArchiverApp {
                 });
             } else {
                 self.settings.github_repo = val;
+                self.settings.update_branch = self.updater.branch_input.trim().to_string();
                 let _ = self.settings.save(&self.paths);
                 self.spawn_fetch_update_targets();
             }
+        }
+        if branch_changed {
+            self.settings.update_branch = self.updater.branch_input.trim().to_string();
+            let _ = self.settings.save(&self.paths);
+            self.spawn_fetch_update_targets();
         }
         if fetch_now {
             self.spawn_fetch_update_targets();

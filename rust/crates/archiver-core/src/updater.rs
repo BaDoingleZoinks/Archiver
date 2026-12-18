@@ -8,6 +8,8 @@ use std::time::Duration;
 use thiserror::Error;
 
 pub const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
+pub const DEFAULT_GITHUB_RAW_BASE: &str = "https://raw.githubusercontent.com";
+pub const DEFAULT_UPDATE_BRANCH: &str = "rust";
 
 #[derive(Debug, Error)]
 pub enum UpdaterError {
@@ -42,14 +44,23 @@ pub struct UpdateTarget {
 pub struct UpdaterClient {
     http: Client,
     api_base: String,
+    raw_base: String,
 }
 
 impl UpdaterClient {
     pub fn new() -> Result<Self, UpdaterError> {
-        Self::with_api_base(DEFAULT_GITHUB_API_BASE)
+        Self::with_bases(DEFAULT_GITHUB_API_BASE, DEFAULT_GITHUB_RAW_BASE)
     }
 
     pub fn with_api_base(api_base: impl Into<String>) -> Result<Self, UpdaterError> {
+        let base = api_base.into();
+        Self::with_bases(base.clone(), base)
+    }
+
+    pub fn with_bases(
+        api_base: impl Into<String>,
+        raw_base: impl Into<String>,
+    ) -> Result<Self, UpdaterError> {
         let http = Client::builder()
             .user_agent(format!("TheArchiver-Updater/{}", crate::APP_VERSION))
             .connect_timeout(Duration::from_secs(10))
@@ -57,46 +68,156 @@ impl UpdaterClient {
         Ok(Self {
             http,
             api_base: api_base.into().trim_end_matches('/').to_string(),
+            raw_base: raw_base.into().trim_end_matches('/').to_string(),
         })
     }
 
-    pub async fn fetch_latest_release_tag(&self, repo: &str) -> Result<Option<String>, UpdaterError> {
+    /// Lists branches available on the configured GitHub repository.
+    pub async fn fetch_branches(&self, repo: &str) -> Result<Vec<String>, UpdaterError> {
         let r = repo.trim();
         if !r.contains('/') {
-            return Ok(None);
+            return Ok(vec![DEFAULT_UPDATE_BRANCH.to_string()]);
         }
-        let url = format!("{}/repos/{r}/releases/latest", self.api_base);
+        let url = format!("{}/repos/{r}/branches?per_page=30", self.api_base);
         let resp = self
             .http
             .get(&url)
             .header("Accept", "application/vnd.github.v3+json")
-            .timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(8))
             .send()
             .await?;
         if !resp.status().is_success() {
+            return Ok(vec![DEFAULT_UPDATE_BRANCH.to_string()]);
+        }
+        let mut names = Vec::new();
+        if let Ok(Value::Array(arr)) = resp.json::<Value>().await {
+            for b in arr {
+                if let Some(name) = b.get("name").and_then(Value::as_str) {
+                    names.push(name.to_string());
+                }
+            }
+        }
+        if names.is_empty() {
+            names.push(DEFAULT_UPDATE_BRANCH.to_string());
+        }
+        Ok(names)
+    }
+
+    /// Reads the Rust workspace version directly from `{repo}/{branch}/rust/Cargo.toml`.
+    pub async fn fetch_branch_cargo_version(&self, repo: &str, branch: &str) -> Option<String> {
+        let r = repo.trim();
+        let b = branch.trim();
+        if !r.contains('/') || b.is_empty() {
+            return None;
+        }
+        let url = format!("{}/{r}/{b}/rust/Cargo.toml", self.raw_base);
+        let resp = self
+            .http
+            .get(&url)
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let text = resp.text().await.ok()?;
+        parse_cargo_toml_version(&text)
+    }
+
+    /// Startup badge check scoped to the selected branch: ignores Python-only releases
+    /// that lack a compiled Windows Rust binary asset.
+    pub async fn fetch_latest_release_tag(
+        &self,
+        repo: &str,
+        branch: &str,
+    ) -> Result<Option<String>, UpdaterError> {
+        let r = repo.trim();
+        let b = branch.trim();
+        if !r.contains('/') {
             return Ok(None);
         }
-        let data: Value = resp.json().await?;
-        Ok(data
-            .get("tag_name")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()))
+        let rel_url = format!("{}/repos/{r}/releases?per_page=20", self.api_base);
+        if let Ok(resp) = self
+            .http
+            .get(&rel_url)
+            .header("Accept", "application/vnd.github.v3+json")
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(Value::Array(releases)) = resp.json::<Value>().await
+        {
+            for rel in &releases {
+                let (asset_url, _, _, _) = pick_windows_asset(rel);
+                if asset_url.is_none() {
+                    continue;
+                }
+                if release_matches_branch(rel, b) {
+                    let tag = rel.get("tag_name").and_then(Value::as_str).unwrap_or("").trim();
+                    let name = rel.get("name").and_then(Value::as_str).unwrap_or("").trim();
+                    if let Some(ver) = extract_semver_label(name).or_else(|| extract_semver_label(tag)) {
+                        return Ok(Some(ver));
+                    }
+                    if !tag.is_empty() {
+                        return Ok(Some(tag.to_string()));
+                    }
+                }
+            }
+        }
+        if let Some(branch_ver) = self.fetch_branch_cargo_version(r, b).await {
+            let clean_b = branch_ver.trim_start_matches('v').trim();
+            let clean_c = crate::APP_VERSION.trim_start_matches('v').trim();
+            if !clean_b.is_empty() && clean_b != clean_c {
+                return Ok(Some(format!("v{clean_b}")));
+            }
+        }
+        Ok(None)
     }
 
     pub async fn fetch_targets(&self, repo: &str) -> Result<Vec<UpdateTarget>, UpdaterError> {
+        self.fetch_targets_for_branch(repo, DEFAULT_UPDATE_BRANCH).await
+    }
+
+    pub async fn fetch_targets_for_branch(
+        &self,
+        repo: &str,
+        branch: &str,
+    ) -> Result<Vec<UpdateTarget>, UpdaterError> {
         let r = repo.trim();
         if !r.contains('/') {
             return Err(UpdaterError::Message(
                 "Please enter a valid GitHub repository (owner/repo).".into(),
             ));
         }
+        let b = if branch.trim().is_empty() {
+            DEFAULT_UPDATE_BRANCH
+        } else {
+            branch.trim()
+        };
 
         let mut targets = Vec::new();
         let mut seen_keys = std::collections::HashSet::new();
 
-        // 1. Official Releases (looking for Windows Rust binary asset + optional SHA256SUMS.txt)
-        let rel_url = format!("{}/repos/{r}/releases?per_page=15", self.api_base);
+        let branch_version = self.fetch_branch_cargo_version(r, b).await;
+        let latest_key = match &branch_version {
+            Some(v) => format!("Latest v{v} ({b} branch)"),
+            None => format!("Latest ({b} branch)"),
+        };
+
+        struct BranchAsset {
+            asset_url: Option<String>,
+            asset_name: Option<String>,
+            asset_sha256: Option<String>,
+            checksums_url: Option<String>,
+            date: String,
+            body: String,
+        }
+        let mut branch_rolling_asset: Option<BranchAsset> = None;
+        let mut release_targets = Vec::new();
+
+        // 1. Official & pre-releases (looking for Windows Rust binary asset + optional SHA256SUMS.txt)
+        let rel_url = format!("{}/repos/{r}/releases?per_page=20", self.api_base);
         if let Ok(resp) = self
             .http
             .get(&rel_url)
@@ -105,47 +226,108 @@ impl UpdaterClient {
             .send()
             .await
             && resp.status().is_success()
-                && let Ok(Value::Array(releases)) = resp.json::<Value>().await {
-                    for rel in releases {
-                        let tag = rel.get("tag_name").and_then(Value::as_str).unwrap_or("");
-                        let name = rel.get("name").and_then(Value::as_str).unwrap_or(tag);
-                        let key = if !name.is_empty() && name != tag {
-                            format!("Release: {tag} ({name})")
-                        } else {
-                            format!("Release: {tag}")
-                        };
-                        let (asset_url, asset_name, asset_sha256, checksums_url) =
-                            pick_windows_asset(&rel);
-                        let note_suffix = if asset_url.is_none() {
-                            "\n\n[Note: This release does not include a pre-built Windows Rust binary asset.]"
-                        } else {
-                            ""
-                        };
-                        seen_keys.insert(format!("Release: {tag}"));
-                        targets.push(UpdateTarget {
-                            display_key: key,
-                            kind: "Official Release".into(),
-                            git_ref: tag.into(),
-                            date: rel
-                                .get("published_at")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .into(),
-                            sha: String::new(),
-                            body: format!(
-                                "{}{note_suffix}",
-                                rel.get("body")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("No release notes.")
-                            ),
-                            asset_url,
-                            asset_name,
-                            asset_sha256,
-                            checksums_url,
-                            is_commit: false,
-                        });
-                    }
+            && let Ok(Value::Array(releases)) = resp.json::<Value>().await
+        {
+            for rel in releases {
+                let tag = rel.get("tag_name").and_then(Value::as_str).unwrap_or("");
+                let name = rel.get("name").and_then(Value::as_str).unwrap_or(tag);
+                let date = rel.get("published_at").and_then(Value::as_str).unwrap_or("");
+                let body = rel.get("body").and_then(Value::as_str).unwrap_or("No release notes.");
+                let (asset_url, asset_name, asset_sha256, checksums_url) = pick_windows_asset(&rel);
+
+                if branch_rolling_asset.is_none()
+                    && asset_url.is_some()
+                    && release_matches_branch(&rel, b)
+                {
+                    branch_rolling_asset = Some(BranchAsset {
+                        asset_url: asset_url.clone(),
+                        asset_name: asset_name.clone(),
+                        asset_sha256: asset_sha256.clone(),
+                        checksums_url: checksums_url.clone(),
+                        date: date.to_string(),
+                        body: body.to_string(),
+                    });
                 }
+
+                let key = if !name.is_empty() && name != tag {
+                    format!("Release: {tag} ({name})")
+                } else {
+                    format!("Release: {tag}")
+                };
+                let note_suffix = if asset_url.is_none() {
+                    "\n\n[Note: This release does not include a pre-built Windows Rust binary asset.]"
+                } else {
+                    ""
+                };
+                seen_keys.insert(format!("Release: {tag}"));
+                release_targets.push(UpdateTarget {
+                    display_key: key,
+                    kind: if rel.get("prerelease").and_then(Value::as_bool).unwrap_or(false) {
+                        "Pre-release / Rolling Build".into()
+                    } else {
+                        "Official Release".into()
+                    },
+                    git_ref: tag.into(),
+                    date: date.into(),
+                    sha: String::new(),
+                    body: format!("{body}{note_suffix}"),
+                    asset_url,
+                    asset_name,
+                    asset_sha256,
+                    checksums_url,
+                    is_commit: false,
+                });
+            }
+        }
+
+        // Always list "Latest (<branch> branch)" at the very top of the dropdown.
+        if let Some(ba) = branch_rolling_asset {
+            targets.push(UpdateTarget {
+                display_key: latest_key,
+                kind: format!("Branch Build ({b})"),
+                git_ref: b.into(),
+                date: ba.date,
+                sha: String::new(),
+                body: format!(
+                    "Tracks the latest pre-built Windows binary published from the '{b}' branch.\n\n{}",
+                    ba.body
+                ),
+                asset_url: ba.asset_url,
+                asset_name: ba.asset_name,
+                asset_sha256: ba.asset_sha256,
+                checksums_url: ba.checksums_url,
+                is_commit: false,
+            });
+        } else {
+            let note = if branch_version.is_some() {
+                format!(
+                    "Branch '{b}' contains the Rust source (v{}), but no pre-built Windows binary release \
+                     ('{b}-latest') has been published yet on GitHub.\n\n\
+                     Once the GitHub Actions workflow publishes '{b}-latest', clicking Update here will \
+                     download, verify SHA-256, back up your old build to local_builds/, and restart automatically.",
+                    branch_version.as_deref().unwrap_or("?")
+                )
+            } else {
+                format!(
+                    "Branch '{b}' does not contain a Rust build (rust/Cargo.toml) or a published Windows binary.\n\
+                     Select the 'rust' branch to update this Rust application."
+                )
+            };
+            targets.push(UpdateTarget {
+                display_key: latest_key,
+                kind: format!("Branch ({b})"),
+                git_ref: b.into(),
+                date: String::new(),
+                sha: String::new(),
+                body: note,
+                asset_url: None,
+                asset_name: None,
+                asset_sha256: None,
+                checksums_url: None,
+                is_commit: false,
+            });
+        }
+        targets.extend(release_targets);
 
         // 2. Git Tags
         let tag_url = format!("{}/repos/{r}/tags?per_page=15", self.api_base);
@@ -191,8 +373,12 @@ impl UpdaterClient {
                     }
                 }
 
-        // 3. Recent Commits (Advanced checkbox)
-        let commit_url = format!("{}/repos/{r}/commits?sha=main&per_page=10", self.api_base);
+        // 3. Recent Commits on selected branch (fixes hardcoded `sha=main`!)
+        let commit_url = format!(
+            "{}/repos/{r}/commits?sha={}&per_page=10",
+            self.api_base,
+            urlencoding::encode(b)
+        );
         if let Ok(resp) = self
             .http
             .get(&commit_url)
@@ -310,6 +496,33 @@ impl UpdaterClient {
             Ok(download_path)
         }
     }
+}
+
+pub fn parse_cargo_toml_version(toml_text: &str) -> Option<String> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r#"(?m)^version\s*=\s*"([^"]+)""#).unwrap());
+    re.captures(toml_text).map(|c| c[1].trim().to_string())
+}
+
+fn extract_semver_label(text: &str) -> Option<String> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r"v?(\d+\.\d+\.\d+)").unwrap());
+    re.captures(text).map(|c| format!("v{}", &c[1]))
+}
+
+fn release_matches_branch(rel: &Value, branch: &str) -> bool {
+    let b = branch.trim().to_lowercase();
+    let tag = rel
+        .get("tag_name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_lowercase();
+    let target = rel
+        .get("target_commitish")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_lowercase();
+    target == b || tag == format!("{b}-latest") || tag.starts_with(&format!("{b}-"))
 }
 
 fn pick_windows_asset(rel: &Value) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
@@ -595,5 +808,85 @@ mod tests {
         });
         let (url, _, _, _) = pick_windows_asset(&rel);
         assert!(url.is_none());
+    }
+
+    #[tokio::test]
+    async fn updater_targets_rust_branch_and_ignores_python_releases() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/branches"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                { "name": "main" },
+                { "name": "rust" }
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/owner/repo/rust/rust/Cargo.toml"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("[workspace.package]\nversion = \"2.3.0\"\n"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/releases"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "tag_name": "v2.9.9",
+                    "name": "Python Only Release",
+                    "target_commitish": "main",
+                    "prerelease": false,
+                    "assets": []
+                },
+                {
+                    "tag_name": "rust-latest",
+                    "name": "The Archiver Rust v2.3.0",
+                    "target_commitish": "rust",
+                    "prerelease": true,
+                    "published_at": "2026-12-19T00:00:00Z",
+                    "body": "Latest rust build",
+                    "assets": [
+                        {
+                            "name": "TheArchiver-v2.3.0-windows-x64.zip",
+                            "browser_download_url": "https://example.com/rust.zip"
+                        },
+                        {
+                            "name": "SHA256SUMS.txt",
+                            "browser_download_url": "https://example.com/SHA256SUMS.txt"
+                        }
+                    ]
+                }
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/commits"))
+            .and(wiremock::matchers::query_param("sha", "rust"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "sha": "abc1234567890",
+                    "commit": { "message": "feat: rust update", "author": { "date": "2026-12-19T00:00:00Z" } }
+                }
+            ])))
+            .mount(&server)
+            .await;
+
+        let client = UpdaterClient::with_bases(server.uri(), server.uri()).unwrap();
+        let branches = client.fetch_branches("owner/repo").await.unwrap();
+        assert!(branches.contains(&"rust".to_string()));
+
+        let badge = client.fetch_latest_release_tag("owner/repo", "rust").await.unwrap();
+        assert_eq!(badge.as_deref(), Some("v2.3.0"));
+
+        let targets = client.fetch_targets_for_branch("owner/repo", "rust").await.unwrap();
+        assert_eq!(targets[0].display_key, "Latest v2.3.0 (rust branch)");
+        assert_eq!(
+            targets[0].asset_url.as_deref(),
+            Some("https://example.com/rust.zip")
+        );
+        assert!(targets.iter().any(|t| t.is_commit && t.sha == "abc1234"));
     }
 }

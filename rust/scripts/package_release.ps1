@@ -73,7 +73,12 @@ try {
     } elseif (-not $SkipHelperDownload) {
         Write-Host "Downloading standalone ffmpeg.exe..." -ForegroundColor Cyan
         $ffZip = Join-Path $distDir "ffmpeg-tmp.zip"
-        Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -OutFile $ffZip
+        if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+            curl.exe -L --fail -o $ffZip "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+            if ($LASTEXITCODE -ne 0) { throw "curl failed to download ffmpeg archive" }
+        } else {
+            Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -OutFile $ffZip
+        }
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $zip = [System.IO.Compression.ZipFile]::OpenRead($ffZip)
         try {

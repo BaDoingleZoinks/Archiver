@@ -125,6 +125,8 @@ pub struct IaSetupState {
 pub struct UpdaterState {
     pub open: bool,
     pub repo_input: String,
+    pub branch_input: String,
+    pub branches: Vec<String>,
     pub targets: Vec<UpdateTarget>,
     pub selected_idx: usize,
     pub show_commits: bool,
@@ -135,6 +137,7 @@ pub struct UpdaterState {
 #[derive(Debug)]
 pub enum InternalUiMsg {
     IaSaveFinished(Result<(IaCredentials, String), String>),
+    UpdaterBranchesLoaded(Vec<String>),
     UpdaterTargetsLoaded(Result<Vec<UpdateTarget>, String>),
     UpdaterStatus(String),
     UpdaterStaged(Result<(PathBuf, String), String>),
@@ -266,6 +269,8 @@ impl ArchiverApp {
             paths,
             updater: UpdaterState {
                 repo_input: settings.github_repo.clone(),
+                branch_input: settings.update_branch.clone(),
+                branches: vec![settings.update_branch.clone()],
                 ..Default::default()
             },
             settings,
@@ -439,6 +444,7 @@ impl ArchiverApp {
     pub fn open_updater(&mut self) {
         self.updater.open = true;
         self.updater.repo_input = self.settings.github_repo.clone();
+        self.updater.branch_input = self.settings.update_branch.clone();
         if self.updater.targets.is_empty() && !self.updater.busy {
             self.spawn_fetch_update_targets();
         }
@@ -446,13 +452,14 @@ impl ArchiverApp {
 
     pub fn spawn_startup_update_check(&self) {
         let repo = self.settings.github_repo.clone();
+        let branch = self.settings.update_branch.clone();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             tokio::time::sleep(Duration::from_millis(1800)).await;
             let Ok(client) = UpdaterClient::new() else {
                 return;
             };
-            if let Ok(Some(tag)) = client.fetch_latest_release_tag(&repo).await {
+            if let Ok(Some(tag)) = client.fetch_latest_release_tag(&repo, &branch).await {
                 let clean_tag = tag.trim_start_matches('v').trim();
                 let clean_cur = APP_VERSION.trim_start_matches('v').trim();
                 if !clean_tag.is_empty() && clean_tag != clean_cur {
@@ -989,15 +996,31 @@ impl ArchiverApp {
             self.updater.status = "Please enter a valid GitHub repository (owner/repo).".into();
             return;
         }
+        let branch = if self.updater.branch_input.trim().is_empty() {
+            archiver_core::updater::DEFAULT_UPDATE_BRANCH.to_string()
+        } else {
+            self.updater.branch_input.trim().to_string()
+        };
+        self.updater.branch_input = branch.clone();
         self.updater.busy = true;
-        self.updater.status = format!("Connecting to GitHub ({repo})...");
+        self.updater.status = format!("Connecting to GitHub ({repo} @ {branch})...");
         let ui_tx = self.ui_tx.clone();
         self.rt.spawn(async move {
-            let res = match UpdaterClient::new() {
-                Ok(client) => client.fetch_targets(&repo).await.map_err(|e| e.to_string()),
-                Err(e) => Err(e.to_string()),
-            };
-            let _ = ui_tx.send(InternalUiMsg::UpdaterTargetsLoaded(res));
+            match UpdaterClient::new() {
+                Ok(client) => {
+                    if let Ok(branches) = client.fetch_branches(&repo).await {
+                        let _ = ui_tx.send(InternalUiMsg::UpdaterBranchesLoaded(branches));
+                    }
+                    let res = client
+                        .fetch_targets_for_branch(&repo, &branch)
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = ui_tx.send(InternalUiMsg::UpdaterTargetsLoaded(res));
+                }
+                Err(e) => {
+                    let _ = ui_tx.send(InternalUiMsg::UpdaterTargetsLoaded(Err(e.to_string())));
+                }
+            }
         });
     }
 
@@ -1284,6 +1307,17 @@ impl ArchiverApp {
                                 message: format!("Could not save credentials:\n{e}"),
                             });
                         }
+                    }
+                }
+                InternalUiMsg::UpdaterBranchesLoaded(branches) => {
+                    self.updater.branches = branches;
+                    if !self
+                        .updater
+                        .branches
+                        .iter()
+                        .any(|b| b == &self.updater.branch_input)
+                    {
+                        self.updater.branches.push(self.updater.branch_input.clone());
                     }
                 }
                 InternalUiMsg::UpdaterTargetsLoaded(res) => {

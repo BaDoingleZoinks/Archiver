@@ -1,0 +1,78 @@
+name: Build & Publish Rust Release
+
+on:
+  push:
+    branches:
+      - rust
+    paths:
+      - "rust/**"
+      - ".github/workflows/rust-release.yml"
+  tags:
+    - "rust-v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build outputs
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Run automated tests
+        working-directory: rust
+        run: cargo test --workspace
+
+      - name: Build and package standalone Windows zip
+        shell: pwsh
+        run: ./rust/scripts/package_release.ps1
+
+      - name: Publish rolling prerelease (never overrides Python Latest Release)
+        if: startsWith(github.ref, 'refs/heads/rust') || github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $cargoToml = Get-Content -Path "rust/Cargo.toml" -Raw
+          $null = $cargoToml -match '(?m)^version\s*=\s*"([^"]+)"'
+          $ver = $Matches[1]
+          $shortSha = "${{ github.sha }}".Substring(0, 7)
+          $zip = Get-Item "rust/dist/TheArchiver-v$ver-windows-x64.zip"
+          $sums = "rust/dist/SHA256SUMS.txt"
+          $notes = "Automated build from the ``rust`` branch (v$ver, commit ``$shortSha``).`n`nMarked as prerelease so Python's updater (``releases/latest``) is never affected."
+
+          gh release view rust-latest *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create rust-latest --prerelease --latest=false --target rust `
+              --title "The Archiver Rust v$ver ($shortSha)" `
+              --notes $notes
+          } else {
+            gh release edit rust-latest --prerelease --latest=false --target rust `
+              --title "The Archiver Rust v$ver ($shortSha)" `
+              --notes $notes
+          }
+          gh release upload rust-latest "$($zip.FullName)" "$sums" --clobber
+
+      - name: Publish tagged Rust prerelease
+        if: startsWith(github.ref, 'refs/tags/rust-v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $zip = Get-ChildItem "rust/dist/TheArchiver-*-windows-x64.zip" | Select-Object -First 1
+          $sums = "rust/dist/SHA256SUMS.txt"
+          gh release create $tag "$($zip.FullName)" "$sums" `
+            --prerelease --latest=false `
+            --title "The Archiver Rust $tag" `
+            --notes "Standalone Windows Rust build for $tag (prerelease so Python's updater is unaffected)."

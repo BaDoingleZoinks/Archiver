@@ -147,6 +147,9 @@ fn is_dir_writable(dir: &Path) -> bool {
 fn default_github_repo() -> String {
     crate::DEFAULT_GITHUB_REPO.to_string()
 }
+fn default_update_branch() -> String {
+    crate::updater::DEFAULT_UPDATE_BRANCH.to_string()
+}
 fn default_ledger_name() -> String {
     "Main Archive".to_string()
 }
@@ -187,6 +190,8 @@ fn default_spn_delay() -> u64 {
 pub struct AppSettings {
     #[serde(default = "default_github_repo")]
     pub github_repo: String,
+    #[serde(default = "default_update_branch")]
+    pub update_branch: String,
     #[serde(default)]
     pub ia_uploader_email: String,
     #[serde(default = "default_ledger_name")]
@@ -248,6 +253,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             github_repo: default_github_repo(),
+            update_branch: default_update_branch(),
             ia_uploader_email: String::new(),
             ledger_name: default_ledger_name(),
             ledger_file: default_ledger_file(),
@@ -305,6 +311,9 @@ impl AppSettings {
         }
         if s.download_dir.trim().is_empty() {
             s.download_dir = paths.data_dir.to_string_lossy().to_string();
+        }
+        if s.update_branch.trim().is_empty() {
+            s.update_branch = default_update_branch();
         }
         s.delay = s.delay.clamp(1, 1440);
         s.rapid_delay = s.rapid_delay.clamp(1, 1440);
