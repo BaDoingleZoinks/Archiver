@@ -13,286 +13,362 @@ use std::path::PathBuf;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+/// Lays out a fixed-width label on the left and lets the body fill the EXACT remaining width.
+/// Avoids `egui::Grid`'s width-latching behavior when the user shrinks the window.
+fn form_row(ui: &mut egui::Ui, label_w: f32, label: &str, add_body: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        if label_w > 0.0 {
+            ui.allocate_ui_with_layout(
+                egui::vec2(label_w, 22.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.label(label);
+                },
+            );
+        }
+        let body_w = ui.available_width().max(80.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(body_w, 22.0),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.set_max_width(body_w);
+                add_body(ui);
+            },
+        );
+    });
+}
+
 impl ArchiverApp {
     pub fn render_youtube_tab(&mut self, ui: &mut egui::Ui) {
-        // Helper sidecar banner if yt-dlp or ffmpeg is missing
-        if !self.sidecars.ready_for_archiving() {
-            let mut missing = Vec::new();
-            if self.sidecars.ytdlp.is_none() {
-                missing.push("yt-dlp.exe");
-            }
-            if self.sidecars.ffmpeg.is_none() {
-                missing.push("ffmpeg.exe");
-            }
-            egui::Frame::group(ui.style())
-                .fill(if self.settings.dark_mode {
-                    Color32::from_rgb(65, 48, 20)
-                } else {
-                    Color32::from_rgb(255, 243, 205)
-                })
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("Missing helper tool(s): {}", missing.join(", ")))
-                                .strong(),
-                        );
-                        if ui
-                            .add_enabled(!self.sidecar_busy, egui::Button::new("Download Missing Helpers"))
-                            .clicked()
-                        {
-                            self.spawn_download_sidecars();
-                        }
-                        if !self.sidecar_status.is_empty() {
-                            ui.label(&self.sidecar_status);
-                        }
-                    });
-                });
-            ui.add_space(4.0);
-        }
+        let total_w = ui.available_width();
+        let total_h = ui.available_height();
+        let label_w = if total_w < 780.0 { 150.0 } else { 195.0 };
 
-        // Configuration Group
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(RichText::new("Configuration").strong());
-            ui.add_space(4.0);
+        // Top section scrolls gently ONLY when window height becomes too short,
+        // keeping the Log/History area guaranteed usable inside the frame.
+        let cfg_max_h = (total_h - 170.0).max(150.0);
+        egui::ScrollArea::vertical()
+            .id_salt("yt_config_outer_scroll")
+            .max_height(cfg_max_h)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.set_max_width(ui.available_width());
 
-            egui::Grid::new("yt_config_grid")
-                .num_columns(2)
-                .spacing([12.0, 6.0])
-                .striped(false)
-                .show(ui, |ui| {
-                    // Row 0: YouTube Playlist URL
-                    ui.label("YouTube Playlist URL:");
-                    ui.horizontal(|ui| {
-                        let avail = (ui.available_width() - 255.0).max(160.0);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.settings.url)
-                                .desired_width(avail)
-                                .hint_text("Paste playlist/channel URL or pick a preset"),
-                        );
-                        egui::ComboBox::from_id_salt("url_presets_dd")
-                            .selected_text("▾")
-                            .width(24.0)
-                            .show_ui(ui, |ui| {
-                                if self.settings.url_presets.is_empty() {
-                                    ui.label("No saved presets");
-                                } else {
-                                    for p in &self.settings.url_presets.clone() {
-                                        if ui.selectable_label(self.settings.url == *p, p).clicked() {
-                                            self.settings.url = p.clone();
-                                        }
-                                    }
+                // Helper sidecar banner if yt-dlp or ffmpeg is missing
+                if !self.sidecars.ready_for_archiving() {
+                    let mut missing = Vec::new();
+                    if self.sidecars.ytdlp.is_none() {
+                        missing.push("yt-dlp.exe");
+                    }
+                    if self.sidecars.ffmpeg.is_none() {
+                        missing.push("ffmpeg.exe");
+                    }
+                    egui::Frame::group(ui.style())
+                        .fill(if self.settings.dark_mode {
+                            Color32::from_rgb(65, 48, 20)
+                        } else {
+                            Color32::from_rgb(255, 243, 205)
+                        })
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Missing helper tool(s): {}",
+                                        missing.join(", ")
+                                    ))
+                                    .strong(),
+                                );
+                                if ui
+                                    .add_enabled(
+                                        !self.sidecar_busy,
+                                        egui::Button::new("Download Missing Helpers"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.spawn_download_sidecars();
+                                }
+                                if !self.sidecar_status.is_empty() {
+                                    ui.label(&self.sidecar_status);
                                 }
                             });
-                        let save_lbl = if self.url_preset_fetching {
-                            "Fetching..."
-                        } else {
-                            "Save Preset"
-                        };
-                        if ui
-                            .add_enabled(!self.url_preset_fetching, egui::Button::new(save_lbl))
-                            .clicked()
-                        {
-                            let val = self.settings.url.trim().to_string();
-                            if !val.is_empty() {
-                                if let Some(ref ytdlp) = self.sidecars.ytdlp {
-                                    self.url_preset_fetching = true;
-                                    let ytdlp_p = ytdlp.clone();
-                                    let tx = self.tx.clone();
-                                    self.rt.spawn(async move {
-                                        let res = fetch_playlist_title(&ytdlp_p, &val)
-                                            .await
-                                            .map_err(|e| e.to_string());
-                                        let _ = tx.send(AppEvent::PlaylistTitleFetched { url: val, result: res });
-                                    });
-                                } else {
-                                    self.dialogs.push_back(DialogKind::Error {
-                                        title: "yt-dlp Missing".into(),
-                                        message: "Please download helper tools first to fetch playlist titles.".into(),
+                        });
+                    ui.add_space(4.0);
+                }
+
+                // Configuration Group (zero Grid width-latching; shrinks smoothly with window)
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("Configuration").strong());
+                    ui.add_space(4.0);
+
+                    // Row 0: YouTube Playlist URL (button-first right_to_left so TextEdit fills exact space)
+                    form_row(ui, label_w, "YouTube Playlist URL:", |ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Delete").clicked() {
+                                let val = self.settings.url.trim().to_string();
+                                if let Some(pos) =
+                                    self.settings.url_presets.iter().position(|x| x == &val)
+                                {
+                                    self.settings.url_presets.remove(pos);
+                                    self.settings.url.clear();
+                                    let _ = self.settings.save(&self.paths);
+                                }
+                            }
+                            if ui.button("Rename").clicked() {
+                                let val = self.settings.url.trim().to_string();
+                                if self.settings.url_presets.contains(&val) {
+                                    let init = val.split(" (").next().unwrap_or("").to_string();
+                                    self.dialogs.push_back(DialogKind::Prompt {
+                                        title: "Rename Preset".into(),
+                                        label: "Enter new name for this playlist:".into(),
+                                        value: init,
+                                        action: PromptAction::RenameUrlPreset { original: val },
                                     });
                                 }
                             }
-                        }
-                        if ui.button("Rename").clicked() {
-                            let val = self.settings.url.trim().to_string();
-                            if self.settings.url_presets.contains(&val) {
-                                let init = val.split(" (").next().unwrap_or("").to_string();
-                                self.dialogs.push_back(DialogKind::Prompt {
-                                    title: "Rename Preset".into(),
-                                    label: "Enter new name for this playlist:".into(),
-                                    value: init,
-                                    action: PromptAction::RenameUrlPreset { original: val },
+                            let save_lbl = if self.url_preset_fetching {
+                                "Fetching..."
+                            } else {
+                                "Save Preset"
+                            };
+                            if ui
+                                .add_enabled(!self.url_preset_fetching, egui::Button::new(save_lbl))
+                                .clicked()
+                            {
+                                let val = self.settings.url.trim().to_string();
+                                if !val.is_empty() {
+                                    if let Some(ref ytdlp) = self.sidecars.ytdlp {
+                                        self.url_preset_fetching = true;
+                                        let ytdlp_p = ytdlp.clone();
+                                        let tx = self.tx.clone();
+                                        self.rt.spawn(async move {
+                                            let res = fetch_playlist_title(&ytdlp_p, &val)
+                                                .await
+                                                .map_err(|e| e.to_string());
+                                            let _ = tx.send(AppEvent::PlaylistTitleFetched {
+                                                url: val,
+                                                result: res,
+                                            });
+                                        });
+                                    } else {
+                                        self.dialogs.push_back(DialogKind::Error {
+                                            title: "yt-dlp Missing".into(),
+                                            message: "Please download helper tools first to fetch playlist titles.".into(),
+                                        });
+                                    }
+                                }
+                            }
+                            egui::ComboBox::from_id_salt("url_presets_dd")
+                                .selected_text("▾")
+                                .width(24.0)
+                                .show_ui(ui, |ui| {
+                                    if self.settings.url_presets.is_empty() {
+                                        ui.label("No saved presets");
+                                    } else {
+                                        for p in &self.settings.url_presets.clone() {
+                                            if ui
+                                                .selectable_label(self.settings.url == *p, p)
+                                                .clicked()
+                                            {
+                                                self.settings.url = p.clone();
+                                            }
+                                        }
+                                    }
                                 });
-                            }
-                        }
-                        if ui.button("Delete").clicked() {
-                            let val = self.settings.url.trim().to_string();
-                            if let Some(pos) = self.settings.url_presets.iter().position(|x| x == &val) {
-                                self.settings.url_presets.remove(pos);
-                                self.settings.url.clear();
-                                let _ = self.settings.save(&self.paths);
-                            }
-                        }
+                            let field_w = ui.available_width().max(80.0);
+                            ui.add_sized(
+                                [field_w, 22.0],
+                                egui::TextEdit::singleline(&mut self.settings.url)
+                                    .hint_text("Paste playlist/channel URL or pick a preset"),
+                            );
+                        });
                     });
-                    ui.end_row();
+                    ui.add_space(4.0);
 
-                    // Row 1: Content Type (Channel only — auto-disabled on playlist/video URLs)
-                    ui.label("Content Type (Channel only):");
-                    let eligible = is_channel_content_type_eligible(&self.settings.url);
-                    if !eligible && self.settings.content_type != "All / Default" {
-                        self.settings.content_type = "All / Default".into();
-                    }
-                    ui.add_enabled_ui(eligible, |ui| {
-                        egui::ComboBox::from_id_salt("content_type_combo")
-                            .selected_text(&self.settings.content_type)
-                            .width(230.0)
+                    // Row 1: Content Type (Channel only)
+                    form_row(ui, label_w, "Content Type (Channel only):", |ui| {
+                        let eligible = is_channel_content_type_eligible(&self.settings.url);
+                        if !eligible && self.settings.content_type != "All / Default" {
+                            self.settings.content_type = "All / Default".into();
+                        }
+                        ui.add_enabled_ui(eligible, |ui| {
+                            let w = ui.available_width().clamp(120.0, 260.0);
+                            egui::ComboBox::from_id_salt("content_type_combo")
+                                .selected_text(&self.settings.content_type)
+                                .width(w)
+                                .show_ui(ui, |ui| {
+                                    for ct in CONTENT_TYPES {
+                                        ui.selectable_value(
+                                            &mut self.settings.content_type,
+                                            (*ct).to_string(),
+                                            *ct,
+                                        );
+                                    }
+                                });
+                        });
+                    });
+                    ui.add_space(4.0);
+
+                    // Row 2: Custom Tags
+                    form_row(ui, label_w, "Custom Tags (comma-separated):", |ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Delete").clicked() {
+                                let val = self.settings.tags.trim().to_string();
+                                if self.settings.tags_presets.contains(&val) {
+                                    self.dialogs.push_back(DialogKind::Confirm {
+                                        title: "Delete Preset".into(),
+                                        message: format!(
+                                            "Are you sure you want to delete this preset?\n\n'{val}'"
+                                        ),
+                                        action: ConfirmAction::DeleteTagPreset(val),
+                                    });
+                                }
+                            }
+                            if ui.button("Save Preset").clicked() {
+                                let val = self.settings.tags.trim().to_string();
+                                if !val.is_empty() && !self.settings.tags_presets.contains(&val) {
+                                    self.settings.tags_presets.push(val);
+                                    let _ = self.settings.save(&self.paths);
+                                    self.dialogs.push_back(DialogKind::Info {
+                                        title: "Preset Saved".into(),
+                                        message: "Tags preset saved successfully!".into(),
+                                    });
+                                }
+                            }
+                            egui::ComboBox::from_id_salt("tags_presets_dd")
+                                .selected_text("▾")
+                                .width(24.0)
+                                .show_ui(ui, |ui| {
+                                    if self.settings.tags_presets.is_empty() {
+                                        ui.label("No saved presets");
+                                    } else {
+                                        for p in &self.settings.tags_presets.clone() {
+                                            if ui
+                                                .selectable_label(self.settings.tags == *p, p)
+                                                .clicked()
+                                            {
+                                                self.settings.tags = p.clone();
+                                            }
+                                        }
+                                    }
+                                });
+                            let field_w = ui.available_width().max(80.0);
+                            ui.add_sized(
+                                [field_w, 22.0],
+                                egui::TextEdit::singleline(&mut self.settings.tags),
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+
+                    // Row 3: Max Resolution
+                    form_row(ui, label_w, "Max Resolution:", |ui| {
+                        let w = ui.available_width().clamp(120.0, 260.0);
+                        egui::ComboBox::from_id_salt("max_res_combo")
+                            .selected_text(&self.settings.max_resolution)
+                            .width(w)
                             .show_ui(ui, |ui| {
-                                for ct in CONTENT_TYPES {
+                                for res in RESOLUTIONS {
                                     ui.selectable_value(
-                                        &mut self.settings.content_type,
-                                        (*ct).to_string(),
-                                        *ct,
+                                        &mut self.settings.max_resolution,
+                                        (*res).to_string(),
+                                        *res,
                                     );
                                 }
                             });
                     });
-                    ui.end_row();
+                    ui.add_space(4.0);
 
-                    // Row 2: Custom Tags
-                    ui.label("Custom Tags (comma-separated):");
-                    ui.horizontal(|ui| {
-                        let avail = (ui.available_width() - 190.0).max(160.0);
-                        ui.add(egui::TextEdit::singleline(&mut self.settings.tags).desired_width(avail));
-                        egui::ComboBox::from_id_salt("tags_presets_dd")
-                            .selected_text("▾")
-                            .width(24.0)
+                    // Row 4: Metadata Language
+                    form_row(ui, label_w, "Metadata Language:", |ui| {
+                        let w = ui.available_width().clamp(120.0, 260.0);
+                        egui::ComboBox::from_id_salt("meta_lang_tab1_combo")
+                            .selected_text(&self.settings.language)
+                            .width(w)
                             .show_ui(ui, |ui| {
-                                if self.settings.tags_presets.is_empty() {
-                                    ui.label("No saved presets");
-                                } else {
-                                    for p in &self.settings.tags_presets.clone() {
-                                        if ui.selectable_label(self.settings.tags == *p, p).clicked() {
-                                            self.settings.tags = p.clone();
-                                        }
-                                    }
+                                for lang in TAB1_LANGUAGES {
+                                    ui.selectable_value(
+                                        &mut self.settings.language,
+                                        (*lang).to_string(),
+                                        *lang,
+                                    );
                                 }
                             });
-                        if ui.button("Save Preset").clicked() {
-                            let val = self.settings.tags.trim().to_string();
-                            if !val.is_empty() && !self.settings.tags_presets.contains(&val) {
-                                self.settings.tags_presets.push(val);
-                                let _ = self.settings.save(&self.paths);
-                                self.dialogs.push_back(DialogKind::Info {
-                                    title: "Preset Saved".into(),
-                                    message: "Tags preset saved successfully!".into(),
-                                });
-                            }
-                        }
-                        if ui.button("Delete").clicked() {
-                            let val = self.settings.tags.trim().to_string();
-                            if self.settings.tags_presets.contains(&val) {
-                                self.dialogs.push_back(DialogKind::Confirm {
-                                    title: "Delete Preset".into(),
-                                    message: format!("Are you sure you want to delete this preset?\n\n'{val}'"),
-                                    action: ConfirmAction::DeleteTagPreset(val),
-                                });
-                            }
-                        }
                     });
-                    ui.end_row();
+                    ui.add_space(4.0);
 
-                    // Row 2: Max Resolution
-                    ui.label("Max Resolution:");
-                    egui::ComboBox::from_id_salt("max_res_combo")
-                        .selected_text(&self.settings.max_resolution)
-                        .width(230.0)
-                        .show_ui(ui, |ui| {
-                            for res in RESOLUTIONS {
-                                ui.selectable_value(
-                                    &mut self.settings.max_resolution,
-                                    (*res).to_string(),
-                                    *res,
-                                );
-                            }
-                        });
-                    ui.end_row();
-
-                    // Row 3: Metadata Language
-                    ui.label("Metadata Language:");
-                    egui::ComboBox::from_id_salt("meta_lang_tab1_combo")
-                        .selected_text(&self.settings.language)
-                        .width(230.0)
-                        .show_ui(ui, |ui| {
-                            for lang in TAB1_LANGUAGES {
-                                ui.selectable_value(
-                                    &mut self.settings.language,
-                                    (*lang).to_string(),
-                                    *lang,
-                                );
-                            }
-                        });
-                    ui.end_row();
-
-                    // Row 4: Cookies
-                    ui.label("Cookies (Browser or .txt):");
-                    ui.horizontal(|ui| {
-                        let avail = (ui.available_width() - 90.0).max(160.0);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.settings.cookies_browser)
-                                .desired_width(avail)
-                                .hint_text("e.g. firefox, chrome, or cookies.txt"),
-                        );
-                        if ui.button("Browse...").clicked()
-                            && let Some(p) = rfd::FileDialog::new()
-                                .set_title("Select Cookies File")
-                                .add_filter("Cookie / Text Files", &["txt"])
-                                .add_filter("All Files", &["*"])
-                                .pick_file()
+                    // Row 5: Cookies
+                    form_row(ui, label_w, "Cookies (Browser or .txt):", |ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Browse...").clicked()
+                                && let Some(p) = rfd::FileDialog::new()
+                                    .set_title("Select Cookies File")
+                                    .add_filter("Cookie / Text Files", &["txt"])
+                                    .add_filter("All Files", &["*"])
+                                    .pick_file()
                             {
                                 self.settings.cookies_browser = p.to_string_lossy().to_string();
                             }
+                            let field_w = ui.available_width().max(80.0);
+                            ui.add_sized(
+                                [field_w, 22.0],
+                                egui::TextEdit::singleline(&mut self.settings.cookies_browser)
+                                    .hint_text("e.g. firefox, chrome, or cookies.txt"),
+                            );
+                        });
                     });
-                    ui.end_row();
+                    ui.add_space(4.0);
 
-                    // Row 5: Rate Limit Delays (Normal & Rapid Mode)
-                    ui.label("Rate Limit Delays:");
-                    ui.horizontal(|ui| {
-                        ui.label("Normal Mode (min):");
-                        ui.add(egui::DragValue::new(&mut self.settings.delay).range(1..=1440));
-                        ui.add_space(12.0);
-                        ui.label("Rapid Mode (min):");
-                        ui.add(egui::DragValue::new(&mut self.settings.rapid_delay).range(1..=1440));
+                    // Row 6: Rate Limit Delays
+                    form_row(ui, label_w, "Rate Limit Delays:", |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Normal Mode (min):");
+                            ui.add(egui::DragValue::new(&mut self.settings.delay).range(1..=1440));
+                            ui.add_space(10.0);
+                            ui.label("Rapid Mode (min):");
+                            ui.add(
+                                egui::DragValue::new(&mut self.settings.rapid_delay)
+                                    .range(1..=1440),
+                            );
+                        });
                     });
-                    ui.end_row();
+                    ui.add_space(4.0);
 
-                    // Row 6: Download Directory
-                    ui.label("Download Directory:");
-                    ui.horizontal(|ui| {
-                        let avail = (ui.available_width() - 90.0).max(160.0);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.settings.download_dir)
-                                .desired_width(avail),
-                        );
-                        if ui.button("Browse...").clicked()
-                            && let Some(dir) = rfd::FileDialog::new()
-                                .set_title("Select Download Directory")
-                                .set_directory(&self.settings.download_dir)
-                                .pick_folder()
+                    // Row 7: Download Directory
+                    form_row(ui, label_w, "Download Directory:", |ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Browse...").clicked()
+                                && let Some(dir) = rfd::FileDialog::new()
+                                    .set_title("Select Download Directory")
+                                    .set_directory(&self.settings.download_dir)
+                                    .pick_folder()
                             {
                                 self.settings.download_dir = dir.to_string_lossy().to_string();
                             }
+                            let field_w = ui.available_width().max(80.0);
+                            ui.add_sized(
+                                [field_w, 22.0],
+                                egui::TextEdit::singleline(&mut self.settings.download_dir),
+                            );
+                        });
                     });
-                    ui.end_row();
+                    ui.add_space(4.0);
 
-                    // Row 7: Active Ledger (locked while archiving)
-                    ui.label("Active Ledger:");
-                    ui.vertical(|ui| {
+                    // Row 8: Active Ledger (dropdown + wrapping buttons so narrow windows never clip!)
+                    form_row(ui, label_w, "Active Ledger:", |ui| {
                         ui.add_enabled_ui(!self.pipeline_running, |ui| {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 let keys: Vec<String> =
                                     self.settings.ledger_presets.keys().cloned().collect();
+                                let dd_w = if ui.available_width() > 540.0 {
+                                    (ui.available_width() - 310.0).max(150.0)
+                                } else {
+                                    ui.available_width().max(150.0)
+                                };
                                 egui::ComboBox::from_id_salt("ledger_combo")
                                     .selected_text(&self.settings.ledger_name)
-                                    .width((ui.available_width() - 320.0).max(140.0))
+                                    .width(dd_w)
                                     .show_ui(ui, |ui| {
                                         for k in keys {
                                             if ui
@@ -300,14 +376,14 @@ impl ArchiverApp {
                                                 .clicked()
                                                 && let Some(p) =
                                                     self.settings.ledger_presets.get(&k).cloned()
-                                                {
-                                                    self.settings.ledger_name = k.clone();
-                                                    self.settings.ledger_file = p.clone();
-                                                    let _ = self.settings.save(&self.paths);
-                                                    self.log_append(&format!(
-                                                        "Active archive ledger switched to: '{k}' ({p})"
-                                                    ));
-                                                }
+                                            {
+                                                self.settings.ledger_name = k.clone();
+                                                self.settings.ledger_file = p.clone();
+                                                let _ = self.settings.save(&self.paths);
+                                                self.log_append(&format!(
+                                                    "Active archive ledger switched to: '{k}' ({p})"
+                                                ));
+                                            }
                                         }
                                     });
                                 if ui.button("Rename").clicked() {
@@ -354,22 +430,24 @@ impl ArchiverApp {
                                         .add_filter("Text Ledger Files", &["txt"])
                                         .add_filter("All Files", &["*"])
                                         .pick_file()
-                                    {
-                                        let def_name = p
-                                            .file_stem()
-                                            .map(|s| s.to_string_lossy().replace('_', " "))
-                                            .unwrap_or_else(|| "Custom Ledger".into());
-                                        self.dialogs.push_back(DialogKind::Prompt {
-                                            title: "Ledger Name".into(),
-                                            label: "Enter a friendly display name for this ledger:".into(),
-                                            value: def_name,
-                                            action: PromptAction::ChooseLedgerFriendlyName { path: p },
-                                        });
-                                    }
+                                {
+                                    let def_name = p
+                                        .file_stem()
+                                        .map(|s| s.to_string_lossy().replace('_', " "))
+                                        .unwrap_or_else(|| "Custom Ledger".into());
+                                    self.dialogs.push_back(DialogKind::Prompt {
+                                        title: "Ledger Name".into(),
+                                        label: "Enter a friendly display name for this ledger:"
+                                            .into(),
+                                        value: def_name,
+                                        action: PromptAction::ChooseLedgerFriendlyName { path: p },
+                                    });
+                                }
                                 if ui.button("New Ledger...").clicked() {
                                     self.dialogs.push_back(DialogKind::Prompt {
                                         title: "New Ledger".into(),
-                                        label: "Enter a friendly display name for the new ledger:".into(),
+                                        label: "Enter a friendly display name for the new ledger:"
+                                            .into(),
                                         value: "My Archive".into(),
                                         action: PromptAction::NewLedgerFriendlyName,
                                     });
@@ -377,137 +455,167 @@ impl ArchiverApp {
                             });
                         });
                         let active_path = self.settings.active_ledger_path(&self.paths);
-                        ui.label(
-                            RichText::new(format!("File: {}", active_path.display()))
-                                .small()
-                                .color(Color32::GRAY),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("File: {}", active_path.display()))
+                                    .small()
+                                    .color(Color32::GRAY),
+                            )
+                            .wrap(),
                         );
                     });
-                    ui.end_row();
+                    ui.add_space(4.0);
 
-                    // Row 8-11: Checkboxes
-                    ui.label("");
-                    ui.checkbox(
-                        &mut self.settings.rapid_mode,
-                        "Rapid Upload Mode (Skip IA derivation; remember to queue with Metadata Editor)",
-                    );
-                    ui.end_row();
-
-                    ui.label("");
-                    ui.checkbox(
-                        &mut self.settings.keep_files,
-                        "Keep video files locally after successful upload",
-                    );
-                    ui.end_row();
-
-                    ui.label("");
-                    ui.checkbox(
-                        &mut self.settings.prevent_sleep,
-                        "Prevent PC from sleeping while archiving",
-                    );
-                    ui.end_row();
-
-                    ui.label("");
-                    ui.checkbox(
-                        &mut self.settings.reverse_playlist,
-                        "Download Oldest First (Reverse Playlist)",
-                    );
-                    ui.end_row();
+                    // Checkboxes (indented to align with inputs on normal width)
+                    let indent = if total_w < 780.0 { 0.0 } else { label_w + 8.0 };
+                    ui.horizontal(|ui| {
+                        if indent > 0.0 {
+                            ui.add_space(indent);
+                        }
+                        ui.vertical(|ui| {
+                            ui.checkbox(
+                                &mut self.settings.rapid_mode,
+                                "Rapid Upload Mode (Skip IA derivation; remember to queue with Metadata Editor)",
+                            );
+                            ui.checkbox(
+                                &mut self.settings.keep_files,
+                                "Keep video files locally after successful upload",
+                            );
+                            ui.checkbox(
+                                &mut self.settings.prevent_sleep,
+                                "Prevent PC from sleeping while archiving",
+                            );
+                            ui.checkbox(
+                                &mut self.settings.reverse_playlist,
+                                "Download Oldest First (Reverse Playlist)",
+                            );
+                        });
+                    });
                 });
-        });
 
-        ui.add_space(6.0);
+                ui.add_space(6.0);
 
-        // Action Buttons Row + Elapsed Cooldown Timer
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!self.pipeline_running, egui::Button::new("Start Archiving"))
-                .clicked()
-            {
-                self.start_archiving_pipeline();
-            }
+                // Action Buttons Row (wraps cleanly) + Status Row (progress left, elapsed right)
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(!self.pipeline_running, egui::Button::new("Start Archiving"))
+                        .clicked()
+                    {
+                        self.start_archiving_pipeline();
+                    }
 
-            let pause_lbl = if self.pipeline_paused { "Resume" } else { "Pause" };
-            if ui
-                .add_enabled(self.pipeline_running, egui::Button::new(pause_lbl))
-                .clicked()
-                && let Some(ref ctrl) = self.pipeline_control {
-                    self.pipeline_paused = !self.pipeline_paused;
-                    let _ = ctrl.paused_tx.send(self.pipeline_paused);
-                    if self.pipeline_paused {
-                        self.log_append("\n[PAUSE] Pipeline paused by user. Click 'Resume' to continue.");
+                    let pause_lbl = if self.pipeline_paused {
+                        "Resume"
                     } else {
-                        self.log_append("\n[RESUME] Pipeline resumed.");
+                        "Pause"
+                    };
+                    if ui
+                        .add_enabled(self.pipeline_running, egui::Button::new(pause_lbl))
+                        .clicked()
+                        && let Some(ref ctrl) = self.pipeline_control
+                    {
+                        self.pipeline_paused = !self.pipeline_paused;
+                        let _ = ctrl.paused_tx.send(self.pipeline_paused);
+                        if self.pipeline_paused {
+                            self.log_append(
+                                "\n[PAUSE] Pipeline paused by user. Click 'Resume' to continue.",
+                            );
+                        } else {
+                            self.log_append("\n[RESUME] Pipeline resumed.");
+                        }
                     }
-                }
 
-            if ui
-                .add_enabled(self.pipeline_running, egui::Button::new("Stop"))
-                .clicked()
-            {
-                self.log_append("\n=== Stop Requested ===");
-                self.log_append("Terminating current tasks and stopping pipeline...");
-                if let Some(ref ctrl) = self.pipeline_control {
-                    ctrl.cancel.cancel();
-                    let _ = ctrl.paused_tx.send(false);
-                }
-                self.pipeline_progress = "-/- for channel/playlist".into();
-            }
-
-            if ui.button("Open Active Ledger").clicked() {
-                let path = self.settings.active_ledger_path(&self.paths);
-                if path.exists() {
-                    if let Err(e) = open_path_or_url(&path.to_string_lossy()) {
-                        self.log_append(&format!("Warning: Could not open ledger: {e}"));
+                    if ui
+                        .add_enabled(self.pipeline_running, egui::Button::new("Stop"))
+                        .clicked()
+                    {
+                        self.log_append("\n=== Stop Requested ===");
+                        self.log_append("Terminating current tasks and stopping pipeline...");
+                        if let Some(ref ctrl) = self.pipeline_control {
+                            ctrl.cancel.cancel();
+                            let _ = ctrl.paused_tx.send(false);
+                        }
+                        self.pipeline_progress = "-/- for channel/playlist".into();
                     }
-                } else {
-                    self.dialogs.push_back(DialogKind::Confirm {
-                        title: "File Not Found".into(),
-                        message: format!(
-                            "Ledger file for '{}' does not exist yet:\n\n{}\n\nWould you like to create it now?",
-                            self.settings.ledger_name,
-                            path.display()
-                        ),
-                        action: ConfirmAction::CreateMissingLedger {
-                            name: self.settings.ledger_name.clone(),
-                            path,
-                        },
+
+                    if ui.button("Open Active Ledger").clicked() {
+                        let path = self.settings.active_ledger_path(&self.paths);
+                        if path.exists() {
+                            if let Err(e) = open_path_or_url(&path.to_string_lossy()) {
+                                self.log_append(&format!("Warning: Could not open ledger: {e}"));
+                            }
+                        } else {
+                            self.dialogs.push_back(DialogKind::Confirm {
+                                title: "File Not Found".into(),
+                                message: format!(
+                                    "Ledger file for '{}' does not exist yet:\n\n{}\n\nWould you like to create it now?",
+                                    self.settings.ledger_name,
+                                    path.display()
+                                ),
+                                action: ConfirmAction::CreateMissingLedger {
+                                    name: self.settings.ledger_name.clone(),
+                                    path,
+                                },
+                            });
+                        }
+                    }
+
+                    if ui.button("Open Settings").clicked() {
+                        let _ = self.settings.save(&self.paths);
+                        if let Err(e) =
+                            open_path_or_url(&self.paths.settings_path().to_string_lossy())
+                        {
+                            self.dialogs.push_back(DialogKind::Error {
+                                title: "Error".into(),
+                                message: format!("Could not open settings.json: {e}"),
+                            });
+                        }
+                    }
+                });
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&self.pipeline_progress).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let elapsed_txt = self.elapsed_upload_label();
+                        if ui
+                            .add(
+                                egui::Label::new(RichText::new(elapsed_txt).strong())
+                                    .sense(egui::Sense::click()),
+                            )
+                            .on_hover_text("Click to sync latest upload time from Archive.org")
+                            .clicked()
+                        {
+                            self.spawn_remote_upload_sync(true);
+                        }
                     });
-                }
-            }
-
-            if ui.button("Open Settings").clicked() {
-                let _ = self.settings.save(&self.paths);
-                if let Err(e) = open_path_or_url(&self.paths.settings_path().to_string_lossy()) {
-                    self.dialogs.push_back(DialogKind::Error {
-                        title: "Error".into(),
-                        message: format!("Could not open settings.json: {e}"),
-                    });
-                }
-            }
-
-            ui.add_space(10.0);
-            ui.label(RichText::new(&self.pipeline_progress).strong());
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let elapsed_txt = self.elapsed_upload_label();
-                if ui
-                    .add(egui::Label::new(RichText::new(elapsed_txt).strong()).sense(egui::Sense::click()))
-                    .on_hover_text("Click to sync latest upload time from Archive.org")
-                    .clicked()
-                {
-                    self.spawn_remote_upload_sync(true);
-                }
+                });
             });
-        });
 
         ui.add_space(6.0);
 
-        // Nested Log / History Sub-tabs
-        ui.horizontal(|ui| {
+        // Nested Log / History Sub-tabs (fills EXACT remaining height inside frame)
+        ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.log_sub_tab, LogSubTab::Activity, "Activity Log");
             ui.selectable_value(&mut self.log_sub_tab, LogSubTab::History, "Archive History");
+            if self.log_sub_tab == LogSubTab::History {
+                ui.add_space(10.0);
+                if ui
+                    .add_enabled(
+                        !self.history_syncing,
+                        egui::Button::new("Sync & Refresh from Account"),
+                    )
+                    .clicked()
+                {
+                    self.spawn_history_sync();
+                }
+                ui.label(
+                    RichText::new(&self.history_status)
+                        .small()
+                        .color(Color32::GRAY),
+                );
+            }
         });
+        ui.add_space(2.0);
 
         let text_bg = if self.settings.dark_mode {
             Color32::from_rgb(30, 30, 30)
@@ -520,55 +628,46 @@ impl ArchiverApp {
             Color32::BLACK
         };
 
-        match self.log_sub_tab {
-            LogSubTab::Activity => {
-                egui::Frame::group(ui.style()).fill(text_bg).show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("activity_log_scroll")
-                        .stick_to_bottom(true)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::multiline(&mut self.log_text.as_str())
-                                    .font(egui::TextStyle::Monospace)
-                                    .text_color(text_fg)
-                                    .frame(egui::Frame::NONE)
-                                    .desired_width(f32::INFINITY),
-                            );
-                        });
-                });
-            }
-            LogSubTab::History => {
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            !self.history_syncing,
-                            egui::Button::new("Sync & Refresh from Account"),
-                        )
-                        .clicked()
-                    {
-                        self.spawn_history_sync();
+        let log_rect = ui.available_size();
+        ui.allocate_ui(egui::vec2(log_rect.x.max(100.0), log_rect.y.max(80.0)), |ui| {
+            egui::Frame::group(ui.style()).fill(text_bg).show(ui, |ui| {
+                let inner_w = ui.available_width();
+                let inner_h = ui.available_height();
+                ui.set_min_size(egui::vec2(inner_w, inner_h));
+                match self.log_sub_tab {
+                    LogSubTab::Activity => {
+                        egui::ScrollArea::vertical()
+                            .id_salt("activity_log_scroll")
+                            .stick_to_bottom(true)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut self.log_text.as_str())
+                                        .font(egui::TextStyle::Monospace)
+                                        .text_color(text_fg)
+                                        .frame(egui::Frame::NONE)
+                                        .desired_width(ui.available_width()),
+                                );
+                            });
                     }
-                    ui.label(RichText::new(&self.history_status).small().color(Color32::GRAY));
-                });
-                ui.add_space(3.0);
-                egui::Frame::group(ui.style()).fill(text_bg).show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("history_log_scroll")
-                        .stick_to_bottom(true)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::multiline(&mut self.history_text.as_str())
-                                    .font(egui::TextStyle::Monospace)
-                                    .text_color(text_fg)
-                                    .frame(egui::Frame::NONE)
-                                    .desired_width(f32::INFINITY),
-                            );
-                        });
-                });
-            }
-        }
+                    LogSubTab::History => {
+                        egui::ScrollArea::vertical()
+                            .id_salt("history_log_scroll")
+                            .stick_to_bottom(true)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut self.history_text.as_str())
+                                        .font(egui::TextStyle::Monospace)
+                                        .text_color(text_fg)
+                                        .frame(egui::Frame::NONE)
+                                        .desired_width(ui.available_width()),
+                                );
+                            });
+                    }
+                }
+            });
+        });
     }
 
     pub fn start_archiving_pipeline(&mut self) {
@@ -583,7 +682,8 @@ impl ArchiverApp {
         let Some(ytdlp_path) = self.sidecars.ytdlp.clone() else {
             self.dialogs.push_back(DialogKind::Error {
                 title: "yt-dlp Missing".into(),
-                message: "yt-dlp.exe was not found. Click 'Download Missing Helpers' above first.".into(),
+                message: "yt-dlp.exe was not found. Click 'Download Missing Helpers' above first."
+                    .into(),
             });
             return;
         };
@@ -713,7 +813,9 @@ impl ArchiverApp {
             return;
         }
         let path_str = path.to_string_lossy().to_string();
-        self.settings.ledger_presets.insert(name.clone(), path_str.clone());
+        self.settings
+            .ledger_presets
+            .insert(name.clone(), path_str.clone());
         self.settings.ledger_name = name.clone();
         self.settings.ledger_file = path_str.clone();
         let _ = self.settings.save(&self.paths);

@@ -7,55 +7,96 @@ use tokio::sync::Semaphore;
 
 impl ArchiverApp {
     pub fn render_wayback_tab(&mut self, ui: &mut egui::Ui) {
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(RichText::new("Wikipedia Page Settings").strong());
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label("Wikipedia URL:");
-                let avail = (ui.available_width() - 140.0).max(160.0);
-                ui.add(egui::TextEdit::singleline(&mut self.wiki_url).desired_width(avail));
-                if ui
-                    .add_enabled(!self.wayback_fetching, egui::Button::new("Fetch References"))
-                    .clicked()
-                {
-                    self.start_fetch_wiki_references();
-                }
+        // Exact auto-sized bottom status bar (never clipped when resizing)
+        egui::Panel::bottom("wayback_status_bar")
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.separator();
+                ui.add(egui::Label::new(RichText::new(&self.wayback_status).italics().small()).wrap());
             });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut self.settings.spn_screenshot, "Save Screenshot");
-                ui.checkbox(&mut self.settings.spn_outlinks, "Save Outlinks");
-                ui.checkbox(
-                    &mut self.settings.spn_personal,
-                    "Save to My Web Archive (Requires IA login)",
-                );
-                ui.label("| SPN Cooldown (s):");
-                ui.add(egui::DragValue::new(&mut self.settings.spn_delay).range(1..=300));
-            });
-        });
 
-        ui.add_space(6.0);
-
-        let bottom_height = 24.0;
-        let list_height = (ui.available_height() - bottom_height).max(120.0);
-        ui.allocate_ui(egui::vec2(ui.available_width(), list_height), |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("wayback_pills_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if self.wayback_pills.is_empty() {
-                        ui.label(
-                            RichText::new("Enter a Wikipedia article URL above and click 'Fetch References'.")
-                                .italics()
-                                .color(Color32::GRAY),
+        // Top settings panel (button-first URL row + wrapping SPN controls)
+        egui::Panel::top("wayback_top_panel")
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("Wikipedia Page Settings").strong());
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Wikipedia URL:");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.wayback_fetching,
+                                    egui::Button::new("Fetch References"),
+                                )
+                                .clicked()
+                            {
+                                self.start_fetch_wiki_references();
+                            }
+                            let url_w = ui.available_width().max(80.0);
+                            ui.add_sized(
+                                [url_w, 22.0],
+                                egui::TextEdit::singleline(&mut self.wiki_url)
+                                    .hint_text("https://en.wikipedia.org/wiki/..."),
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut self.settings.spn_screenshot, "Save Screenshot");
+                        ui.checkbox(&mut self.settings.spn_outlinks, "Save Outlinks");
+                        ui.checkbox(
+                            &mut self.settings.spn_personal,
+                            "Save to My Web Archive (Requires IA login)",
                         );
-                    }
-                    let mut queue_idx = None;
-                    for (idx, pill) in self.wayback_pills.iter().enumerate() {
-                        egui::Frame::group(ui.style()).show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.set_width((ui.available_width() - 120.0).max(200.0));
+                        ui.label("| SPN Cooldown (s):");
+                        ui.add(
+                            egui::DragValue::new(&mut self.settings.spn_delay).range(1..=300),
+                        );
+                    });
+                });
+                ui.add_space(4.0);
+            });
+
+        // Remaining space: scrollable pill cards with button-first right_to_left
+        egui::ScrollArea::vertical()
+            .id_salt("wayback_pills_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.wayback_pills.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Enter a Wikipedia article URL above and click 'Fetch References'.",
+                            )
+                            .italics()
+                            .color(Color32::GRAY),
+                        )
+                        .wrap(),
+                    );
+                }
+                let mut queue_idx = None;
+                for (idx, pill) in self.wayback_pills.iter().enumerate() {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    pill.button_enabled,
+                                    egui::Button::new(&pill.button_text),
+                                )
+                                .clicked()
+                            {
+                                queue_idx = Some(idx);
+                            }
+                            let inner_w = ui.available_width().max(120.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(inner_w, 0.0),
+                                egui::Layout::top_down(egui::Align::LEFT),
+                                |ui| {
+                                    ui.set_max_width(inner_w);
                                     ui.horizontal(|ui| {
                                         if pill.is_dead {
                                             ui.label(
@@ -65,58 +106,49 @@ impl ArchiverApp {
                                             );
                                         }
                                         let mut url_copy = pill.url.clone();
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut url_copy)
-                                                .desired_width(ui.available_width()),
+                                        let fw = ui.available_width().max(60.0);
+                                        ui.add_sized(
+                                            [fw, 20.0],
+                                            egui::TextEdit::singleline(&mut url_copy),
                                         );
                                     });
-                                    ui.label(
-                                        RichText::new(&pill.avail_text)
-                                            .color(self.status_color(pill.avail_color)),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&pill.avail_text)
+                                                .color(self.status_color(pill.avail_color)),
+                                        )
+                                        .wrap(),
                                     );
                                     if let Some(ref arch_url) = pill.archive_url {
                                         let mut a_copy = arch_url.clone();
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut a_copy)
-                                                .desired_width(ui.available_width()),
+                                        let fw = ui.available_width().max(60.0);
+                                        ui.add_sized(
+                                            [fw, 20.0],
+                                            egui::TextEdit::singleline(&mut a_copy),
                                         );
                                     }
-                                });
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui
-                                        .add_enabled(
-                                            pill.button_enabled,
-                                            egui::Button::new(&pill.button_text),
-                                        )
-                                        .clicked()
-                                    {
-                                        queue_idx = Some(idx);
-                                    }
-                                });
-                            });
+                                },
+                            );
                         });
-                        ui.add_space(3.0);
-                    }
+                    });
+                    ui.add_space(3.0);
+                }
 
-                    if let Some(idx) = queue_idx {
-                        let url = self.wayback_pills[idx].url.clone();
-                        self.wayback_pills[idx].button_enabled = false;
-                        self.wayback_pills[idx].button_text = "Queued...".into();
-                        self.wayback_status = format!("Queued {url}");
-                        let _ = self.spn_job_tx.send(SpnJobRequest {
-                            url,
-                            capture_screenshot: self.settings.spn_screenshot,
-                            capture_outlinks: self.settings.spn_outlinks,
-                            personal_archive: self.settings.spn_personal,
-                            cooldown_secs: self.settings.spn_delay,
-                            creds: self.creds.clone(),
-                        });
-                    }
-                });
-        });
-
-        ui.separator();
-        ui.label(RichText::new(&self.wayback_status).italics().small());
+                if let Some(idx) = queue_idx {
+                    let url = self.wayback_pills[idx].url.clone();
+                    self.wayback_pills[idx].button_enabled = false;
+                    self.wayback_pills[idx].button_text = "Queued...".into();
+                    self.wayback_status = format!("Queued {url}");
+                    let _ = self.spn_job_tx.send(SpnJobRequest {
+                        url,
+                        capture_screenshot: self.settings.spn_screenshot,
+                        capture_outlinks: self.settings.spn_outlinks,
+                        personal_archive: self.settings.spn_personal,
+                        cooldown_secs: self.settings.spn_delay,
+                        creds: self.creds.clone(),
+                    });
+                }
+            });
     }
 
     fn start_fetch_wiki_references(&mut self) {
@@ -177,9 +209,12 @@ impl ArchiverApp {
                                 return;
                             }
                             if !c.check_link_live(&link).await {
-                                let _ = tx_i.send(AppEvent::Wayback(WaybackPillEvent::Dead(link.clone())));
+                                let _ = tx_i.send(AppEvent::Wayback(WaybackPillEvent::Dead(
+                                    link.clone(),
+                                )));
                             }
-                            let (text, color) = c.check_availability_with_cancel(&link, &cancel_i).await;
+                            let (text, color) =
+                                c.check_availability_with_cancel(&link, &cancel_i).await;
                             let _ = tx_i.send(AppEvent::Wayback(WaybackPillEvent::Availability {
                                 url: link,
                                 text,

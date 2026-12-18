@@ -1622,42 +1622,64 @@ impl eframe::App for ArchiverApp {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
 
-        // Top Header Bar (matches Tkinter header toolbar)
+        // Top Header Bar (matches Tkinter header toolbar; wraps cleanly when narrowed)
         egui::Panel::top("header_bar").show(ui, |ui| {
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("The Archiver (v{APP_VERSION})")).strong().size(14.5));
+            let compact = ui.available_width() < 780.0;
+            let ia_btn_text = if self.creds.has_s3_keys() {
+                format!("IA: {}", self.creds.masked_access())
+            } else {
+                "IA Account Setup".into()
+            };
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(self.update_btn_text.as_str()).clicked() {
-                        self.open_updater();
-                    }
-
-                    let ia_btn_text = if self.creds.has_s3_keys() {
-                        format!("IA: {}", self.creds.masked_access())
-                    } else {
-                        "IA Account Setup".into()
-                    };
-                    if ui.button(ia_btn_text).clicked() {
-                        self.open_ia_setup();
-                    }
-
+            if compact {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("The Archiver (v{APP_VERSION})")).strong().size(14.5));
+                    ui.add_space(8.0);
                     let mut dark = self.settings.dark_mode;
                     if ui.checkbox(&mut dark, "Dark Mode").changed() {
                         self.settings.dark_mode = dark;
                         self.apply_theme(&ctx);
                         let _ = self.settings.save(&self.paths);
                     }
-
+                });
+                ui.horizontal_wrapped(|ui| {
                     if ui.button(self.ia_status_text.as_str()).clicked() {
                         self.spawn_ia_status_check();
                     }
+                    if ui.button(ia_btn_text).clicked() {
+                        self.open_ia_setup();
+                    }
+                    if ui.button(self.update_btn_text.as_str()).clicked() {
+                        self.open_updater();
+                    }
                 });
-            });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("The Archiver (v{APP_VERSION})")).strong().size(14.5));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(self.update_btn_text.as_str()).clicked() {
+                            self.open_updater();
+                        }
+                        if ui.button(ia_btn_text).clicked() {
+                            self.open_ia_setup();
+                        }
+                        let mut dark = self.settings.dark_mode;
+                        if ui.checkbox(&mut dark, "Dark Mode").changed() {
+                            self.settings.dark_mode = dark;
+                            self.apply_theme(&ctx);
+                            let _ = self.settings.save(&self.paths);
+                        }
+                        if ui.button(self.ia_status_text.as_str()).clicked() {
+                            self.spawn_ia_status_check();
+                        }
+                    });
+                });
+            }
             ui.add_space(2.0);
             ui.separator();
             // Main 3-Tab Strip
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.active_tab, MainTab::YouTube, "YouTube Video Archiver");
                 ui.selectable_value(&mut self.active_tab, MainTab::Wayback, "Wayback Page Archiver");
                 ui.selectable_value(&mut self.active_tab, MainTab::Metadata, "Metadata Editor");

@@ -22,8 +22,11 @@ impl ArchiverApp {
         let mut close = false;
         let mut trigger_save = false;
 
+        let content = ctx.content_rect();
+        let modal_w = (content.width() - 48.0).clamp(320.0, 520.0);
+
         egui::Modal::new(egui::Id::unique("ia_setup_modal")).show(ctx, |ui| {
-            ui.set_min_width(500.0);
+            ui.set_width(modal_w);
             ui.heading("Internet Archive Account Setup");
             ui.add_space(4.0);
 
@@ -61,26 +64,26 @@ impl ArchiverApp {
                 }
                 ui.add_space(6.0);
                 ui.label("S3 Access Key:");
-                ui.add(egui::TextEdit::singleline(&mut self.ia_setup.s3_access).desired_width(460.0));
+                ui.add_sized([ui.available_width(), 22.0], egui::TextEdit::singleline(&mut self.ia_setup.s3_access));
                 ui.label("S3 Secret Key:");
-                ui.add(
+                ui.add_sized(
+                    [ui.available_width(), 22.0],
                     egui::TextEdit::singleline(&mut self.ia_setup.s3_secret)
-                        .password(!self.ia_setup.show_secret)
-                        .desired_width(460.0),
+                        .password(!self.ia_setup.show_secret),
                 );
                 ui.checkbox(&mut self.ia_setup.show_secret, "Show secret key");
                 ui.label("Account Email / Screenname (Optional, for account search):");
-                ui.add(egui::TextEdit::singleline(&mut self.ia_setup.s3_email).desired_width(460.0));
+                ui.add_sized([ui.available_width(), 22.0], egui::TextEdit::singleline(&mut self.ia_setup.s3_email));
             } else {
                 ui.label("Log in with your Archive.org credentials to fetch and save your keys:");
                 ui.add_space(6.0);
                 ui.label("Archive.org Email:");
-                ui.add(egui::TextEdit::singleline(&mut self.ia_setup.login_email).desired_width(460.0));
+                ui.add_sized([ui.available_width(), 22.0], egui::TextEdit::singleline(&mut self.ia_setup.login_email));
                 ui.label("Archive.org Password:");
-                ui.add(
+                ui.add_sized(
+                    [ui.available_width(), 22.0],
                     egui::TextEdit::singleline(&mut self.ia_setup.login_password)
-                        .password(!self.ia_setup.show_password)
-                        .desired_width(460.0),
+                        .password(!self.ia_setup.show_password),
                 );
                 ui.checkbox(&mut self.ia_setup.show_password, "Show password");
                 ui.label(
@@ -226,8 +229,12 @@ impl ArchiverApp {
             rows
         };
 
+        let content = ctx.content_rect();
+        let modal_w = (content.width() - 48.0).clamp(360.0, 900.0);
+        let table_h = (content.height() - 220.0).clamp(140.0, 380.0);
+
         egui::Modal::new(egui::Id::unique("import_preview_modal")).show(ctx, |ui| {
-            ui.set_min_width(840.0);
+            ui.set_width(modal_w);
             ui.heading("Preview Batch Import Changes");
             ui.add_space(4.0);
             ui.label(
@@ -258,33 +265,37 @@ impl ArchiverApp {
             }
 
             ui.add_space(6.0);
-            ui.allocate_ui(egui::vec2(ui.available_width(), 320.0), |ui| {
-                TableBuilder::new(ui)
-                    .striped(true)
-                    .resizable(true)
-                    .column(Column::initial(130.0))
-                    .column(Column::initial(190.0))
-                    .column(Column::exact(70.0))
-                    .column(Column::initial(220.0))
-                    .column(Column::remainder())
-                    .header(22.0, |mut h| {
-                        for title in ["Identifier", "Title", "Field", "Old Value", "New Value"] {
-                            h.col(|ui| {
-                                ui.strong(title);
+            egui::ScrollArea::horizontal()
+                .id_salt("preview_table_hscroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    TableBuilder::new(ui)
+                        .striped(true)
+                        .resizable(true)
+                        .max_scroll_height(table_h)
+                        .column(Column::initial(130.0))
+                        .column(Column::initial(190.0))
+                        .column(Column::exact(70.0))
+                        .column(Column::initial(220.0))
+                        .column(Column::initial(220.0))
+                        .header(22.0, |mut h| {
+                            for title in ["Identifier", "Title", "Field", "Old Value", "New Value"] {
+                                h.col(|ui| {
+                                    ui.strong(title);
+                                });
+                            }
+                        })
+                        .body(|body| {
+                            body.rows(22.0, diff_rows.len(), |mut row| {
+                                let (id, title, field, old, new) = &diff_rows[row.index()];
+                                row.col(|ui| { ui.label(id); });
+                                row.col(|ui| { ui.label(title); });
+                                row.col(|ui| { ui.label(*field); });
+                                row.col(|ui| { ui.label(old); });
+                                row.col(|ui| { ui.label(new); });
                             });
-                        }
-                    })
-                    .body(|body| {
-                        body.rows(22.0, diff_rows.len(), |mut row| {
-                            let (id, title, field, old, new) = &diff_rows[row.index()];
-                            row.col(|ui| { ui.label(id); });
-                            row.col(|ui| { ui.label(title); });
-                            row.col(|ui| { ui.label(*field); });
-                            row.col(|ui| { ui.label(old); });
-                            row.col(|ui| { ui.label(new); });
                         });
-                    });
-            });
+                });
 
             ui.add_space(8.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -318,19 +329,30 @@ impl ArchiverApp {
 
         let (backup_info, has_backup) = self.backup_status_text();
 
+        let content = ctx.content_rect();
+        let modal_w = (content.width() - 48.0).clamp(360.0, 640.0);
+        let notes_max_h = (content.height() - 360.0).clamp(90.0, 180.0);
+
         egui::Modal::new(egui::Id::unique("updater_modal")).show(ctx, |ui| {
-            ui.set_min_width(600.0);
+            ui.set_width(modal_w);
             ui.heading("Version & Update Manager");
             ui.add_space(4.0);
 
             egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.label(RichText::new("GitHub Repository Configuration").strong());
                 ui.horizontal(|ui| {
                     ui.label("GitHub Repo (user/repo):");
-                    ui.add(egui::TextEdit::singleline(&mut self.updater.repo_input).desired_width(290.0));
-                    if ui.button("Save & Connect").clicked() {
-                        save_repo = true;
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Save & Connect").clicked() {
+                            save_repo = true;
+                        }
+                        let fw = ui.available_width().max(80.0);
+                        ui.add_sized(
+                            [fw, 22.0],
+                            egui::TextEdit::singleline(&mut self.updater.repo_input),
+                        );
+                    });
                 });
             });
 
@@ -369,11 +391,12 @@ impl ArchiverApp {
                     .map(|t| t.display_key.as_str())
                     .unwrap_or("(None loaded)");
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Select Target Version:");
+                    let dd_w = (ui.available_width() - 120.0).clamp(160.0, 320.0);
                     egui::ComboBox::from_id_salt("updater_target_dd")
                         .selected_text(selected_label)
-                        .width(300.0)
+                        .width(dd_w)
                         .show_ui(ui, |ui| {
                             for i in &visible_indices {
                                 let t = &self.updater.targets[*i];
@@ -411,7 +434,7 @@ impl ArchiverApp {
                 };
                 egui::ScrollArea::vertical()
                     .id_salt("updater_notes_scroll")
-                    .max_height(140.0)
+                    .max_height(notes_max_h)
                     .show(ui, |ui| {
                         ui.add(
                             egui::TextEdit::multiline(&mut notes.as_str())
@@ -516,9 +539,11 @@ impl ArchiverApp {
         let mut confirmed_action: Option<ConfirmAction> = None;
         let mut submitted_prompt: Option<(PromptAction, String)> = None;
 
+        let content = ctx.content_rect();
+        let dlg_w = (content.width() - 48.0).clamp(280.0, 480.0);
+
         egui::Modal::new(egui::Id::unique("generic_dialog_modal")).show(ctx, |ui| {
-            ui.set_min_width(380.0);
-            ui.set_max_width(500.0);
+            ui.set_width(dlg_w);
             match &mut dialog {
                 DialogKind::Info { title, message } | DialogKind::Error { title, message } => {
                     ui.heading(title.as_str());
@@ -553,7 +578,7 @@ impl ArchiverApp {
                     ui.add_space(6.0);
                     ui.label(label.as_str());
                     ui.add_space(4.0);
-                    ui.add(egui::TextEdit::singleline(value).desired_width(360.0));
+                    ui.add(egui::TextEdit::singleline(value).desired_width(ui.available_width()));
                     ui.add_space(10.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
