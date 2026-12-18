@@ -382,15 +382,49 @@ impl ArchiverApp {
                     if self.updater.branch_input != prev_branch {
                         branch_changed = true;
                     }
-                    let hint = if self.updater.branch_input == "rust" {
-                        "Recommended for this Rust build"
+                    let (hint, hint_color) = if self.updater.branch_input == "rust" {
+                        ("✓ Matching branch for this Rust app", Color32::from_rgb(40, 167, 69))
                     } else if self.updater.branch_input == "main" {
-                        "Python branch (no Rust binaries)"
+                        ("Python branch", Color32::from_rgb(230, 126, 34))
                     } else {
-                        "Custom branch"
+                        ("Custom branch", Color32::from_rgb(230, 126, 34))
                     };
-                    ui.label(RichText::new(hint).small().color(Color32::GRAY));
+                    ui.label(RichText::new(hint).small().color(hint_color));
                 });
+                if self.updater.branch_input != "rust" {
+                    let warn_msg = if self.updater.branch_input == "main" {
+                        "⚠ Wrong branch for this app: 'main' is the Python version. Switch back to 'rust' to update this Rust app."
+                            .to_string()
+                    } else {
+                        format!(
+                            "⚠ Warning: '{}' is not the 'rust' branch. Only use it if it publishes Windows Rust binaries.",
+                            self.updater.branch_input
+                        )
+                    };
+                    ui.add_space(3.0);
+                    egui::Frame::group(ui.style())
+                        .fill(if self.settings.dark_mode {
+                            Color32::from_rgb(65, 42, 16)
+                        } else {
+                            Color32::from_rgb(255, 243, 205)
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(warn_msg)
+                                        .small()
+                                        .strong()
+                                        .color(if self.settings.dark_mode {
+                                            Color32::from_rgb(255, 193, 7)
+                                        } else {
+                                            Color32::from_rgb(133, 100, 4)
+                                        }),
+                                )
+                                .wrap(),
+                            );
+                        });
+                }
             });
 
             ui.add_space(4.0);
