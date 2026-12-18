@@ -24,6 +24,7 @@ env/
 
 # Logs and runtime caches
 *.log
+!rust/tests/fixtures/*.log
 archive_history.log
 metadata_edits.log
 archive_tags_cache.json
