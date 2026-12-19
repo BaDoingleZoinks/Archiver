@@ -322,13 +322,23 @@ impl IaClient {
         let url = format!("{}/metadata/{}", self.archive_base, ident);
 
         // Fetch existing metadata so we emit `replace` vs `add` vs `remove` accurately.
+        // Never treat a failed GET (429/5xx/invalid JSON) as empty metadata, or tag removals vanish.
         let current_resp = self
             .http
             .get(&url)
             .timeout(Duration::from_secs(20))
             .send()
             .await?;
-        let current_json: Value = current_resp.json().await.unwrap_or_else(|_| json!({}));
+        let get_status = current_resp.status();
+        if !get_status.is_success() {
+            let err_body = current_resp.text().await.unwrap_or_default();
+            let snippet: String = err_body.chars().take(160).collect();
+            return Err(IaError::Api(format!(
+                "Failed to read existing metadata for {ident} (HTTP {}): {snippet}",
+                get_status.as_u16()
+            )));
+        }
+        let current_json: Value = current_resp.json().await?;
         let current_meta = current_json
             .get("metadata")
             .and_then(Value::as_object)
@@ -348,6 +358,13 @@ impl IaClient {
             } else {
                 ops.push(json!({ "op": "add", "path": path, "value": val }));
             }
+        }
+
+        if ops.is_empty() {
+            return Ok(ModifyOutcome {
+                status: StatusCode::OK,
+                body: r#"{"success":true,"skipped":true}"#.into(),
+            });
         }
 
         let patch_str = serde_json::to_string(&ops)?;
@@ -665,5 +682,26 @@ mod tests {
     fn encode_meta_value_strips_control_chars() {
         let out = encode_ia_meta_value("hello\x00world\x07!");
         assert_eq!(out, "uri(helloworld%21)");
+    }
+
+    #[tokio::test]
+    async fn modify_metadata_aborts_when_get_fails() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/metadata/yt-archive-fail"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("service unavailable"))
+            .mount(&server)
+            .await;
+
+        let client = IaClient::with_bases(server.uri(), server.uri()).unwrap();
+        let mut patch = BTreeMap::new();
+        patch.insert("subject".into(), json!("REMOVE_TAG"));
+        let err = client
+            .modify_metadata(&fake_creds(), "yt-archive-fail", &patch, -5)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IaError::Api(_)));
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1, "must not POST after failed GET");
     }
 }

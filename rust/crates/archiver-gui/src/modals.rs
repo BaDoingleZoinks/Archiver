@@ -343,7 +343,10 @@ impl ArchiverApp {
                 ui.horizontal(|ui| {
                     ui.label("GitHub Repo (user/repo):");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Save & Connect").clicked() {
+                        if ui
+                            .add_enabled(!self.updater.busy, egui::Button::new("Save & Connect"))
+                            .clicked()
+                        {
                             save_repo = true;
                         }
                         let fw = ui.available_width().max(80.0);
@@ -358,25 +361,27 @@ impl ArchiverApp {
                     ui.label("Update Branch:");
                     let prev_branch = self.updater.branch_input.clone();
                     let cur_label = self.updater.branch_input.clone();
-                    egui::ComboBox::from_id_salt("updater_branch_dd")
-                        .selected_text(cur_label)
-                        .width(150.0)
-                        .show_ui(ui, |ui| {
-                            let mut options = self.updater.branches.clone();
-                            if !options.iter().any(|b| b == "rust") {
-                                options.insert(0, "rust".to_string());
-                            }
-                            for b in options {
-                                let label = if b == "rust" {
-                                    "rust (Rust App)".to_string()
-                                } else if b == "main" {
-                                    "main (Python App)".to_string()
-                                } else {
-                                    b.clone()
-                                };
-                                ui.selectable_value(&mut self.updater.branch_input, b, label);
-                            }
-                        });
+                    ui.add_enabled_ui(!self.updater.busy, |ui| {
+                        egui::ComboBox::from_id_salt("updater_branch_dd")
+                            .selected_text(cur_label)
+                            .width(150.0)
+                            .show_ui(ui, |ui| {
+                                let mut options = self.updater.branches.clone();
+                                if !options.iter().any(|b| b == "rust") {
+                                    options.insert(0, "rust".to_string());
+                                }
+                                for b in options {
+                                    let label = if b == "rust" {
+                                        "rust (Rust App)".to_string()
+                                    } else if b == "main" {
+                                        "main (Python App)".to_string()
+                                    } else {
+                                        b.clone()
+                                    };
+                                    ui.selectable_value(&mut self.updater.branch_input, b, label);
+                                }
+                            });
+                    });
                     if self.updater.branch_input != prev_branch {
                         branch_changed = true;
                     }

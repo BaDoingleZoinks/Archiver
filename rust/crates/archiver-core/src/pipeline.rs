@@ -11,13 +11,14 @@ use crate::platform::SleepGuard;
 use crate::sidecar::{build_ytdlp_command, detect_ytdlp_diagnostic, parse_ytdlp_progress};
 use crate::AppEvent;
 use chrono::Utc;
+use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
 };
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -59,11 +60,27 @@ pub struct MetaJobGuard {
     running: Arc<AtomicBool>,
 }
 
+/// RAII lease that always clears `MetaJobGuard` when dropped (even on panic or abort).
+pub struct MetaJobLease {
+    running: Arc<AtomicBool>,
+}
+
+impl Drop for MetaJobLease {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::SeqCst);
+    }
+}
+
 impl MetaJobGuard {
     pub fn try_acquire(&self) -> bool {
         self.running
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
+    }
+    pub fn lease(&self) -> MetaJobLease {
+        MetaJobLease {
+            running: Arc::clone(&self.running),
+        }
     }
     pub fn release(&self) {
         self.running.store(false, Ordering::SeqCst);
@@ -613,19 +630,59 @@ fn find_info_json(dir: &Path) -> Option<PathBuf> {
     })
 }
 
+fn is_ignored_temp_file(name_lower: &str) -> bool {
+    const IGNORED_EXTS: &[&str] = &[
+        ".json",
+        ".description",
+        ".part",
+        ".ytdl",
+        ".temp",
+        ".tmp",
+        ".aria2",
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".webp",
+        ".vtt",
+        ".srt",
+        ".ass",
+        ".lrc",
+        ".txt",
+    ];
+    if IGNORED_EXTS.iter().any(|ext| name_lower.ends_with(ext)) {
+        return true;
+    }
+    // Skip unmerged single-stream fragments emitted by yt-dlp (e.g., video.f137.mp4, audio.f251.webm).
+    static FRAG_RE: OnceLock<Regex> = OnceLock::new();
+    let re = FRAG_RE.get_or_init(|| Regex::new(r"\.f\d+\.[a-z0-9]+$").unwrap());
+    re.is_match(name_lower)
+}
+
 fn find_video_file(dir: &Path) -> Option<PathBuf> {
-    fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+    const VIDEO_EXTS: &[&str] = &[
+        ".mp4", ".mkv", ".webm", ".mov", ".avi", ".flv", ".m4v", ".ts", ".mpeg", ".mpg", ".ogv",
+        ".3gp",
+    ];
+    let mut fallback: Option<PathBuf> = None;
+    for e in fs::read_dir(dir).ok()?.flatten() {
         let p = e.path();
         if !p.is_file() {
-            return None;
+            continue;
         }
-        let name = p.file_name()?.to_string_lossy().to_lowercase();
-        if !name.ends_with(".json") && !name.ends_with(".description") {
-            Some(p)
-        } else {
-            None
+        let Some(name) = p.file_name().map(|n| n.to_string_lossy().to_lowercase()) else {
+            continue;
+        };
+        if is_ignored_temp_file(&name) {
+            continue;
         }
-    })
+        if VIDEO_EXTS.iter().any(|ext| name.ends_with(ext)) {
+            return Some(p);
+        }
+        if fallback.is_none() {
+            fallback = Some(p);
+        }
+    }
+    fallback
 }
 
 fn clean_dir_contents(dir: &Path, tx: &mpsc::UnboundedSender<AppEvent>) {
@@ -657,6 +714,7 @@ pub async fn run_metadata_jobs(
     cancel: CancellationToken,
     tx: mpsc::UnboundedSender<AppEvent>,
 ) {
+    let _lease = guard.lease();
     let total = jobs.len();
     let mut success_count = 0usize;
     let mut fail_count = 0usize;
@@ -879,6 +937,7 @@ pub async fn run_bulk_derivation(
     cancel: CancellationToken,
     tx: mpsc::UnboundedSender<AppEvent>,
 ) {
+    let _lease = guard.lease();
     let total = identifiers.len();
     let mut success_count = 0usize;
     let mut fail_count = 0usize;
@@ -1233,5 +1292,38 @@ mod tests {
         assert!(!ia_response_succeeded(true, r#"{"success": false, "error": "locked"}"#));
         assert!(!ia_response_succeeded(false, r#"{"success": false}"#));
         assert!(!ia_response_succeeded(false, r#"{"success": true}"#));
+    }
+
+    #[test]
+    fn find_video_file_skips_partial_streams_and_non_videos() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in [
+            "clip.info.json",
+            "clip.description",
+            "clip.mp4.part",
+            "clip.mp4.ytdl",
+            "clip.webp",
+            "clip.f137.mp4",
+            "clip.f251.webm",
+        ] {
+            fs::write(dir.path().join(f), b"x").unwrap();
+        }
+        assert!(find_video_file(dir.path()).is_none());
+
+        fs::write(dir.path().join("clip.mkv"), b"video").unwrap();
+        let found = find_video_file(dir.path()).unwrap();
+        assert_eq!(found.file_name().unwrap(), "clip.mkv");
+    }
+
+    #[test]
+    fn meta_job_lease_releases_automatically_on_drop() {
+        let guard = MetaJobGuard::default();
+        assert!(guard.try_acquire());
+        {
+            let _lease = guard.lease();
+            assert!(guard.is_running());
+        }
+        assert!(!guard.is_running());
+        assert!(guard.try_acquire());
     }
 }

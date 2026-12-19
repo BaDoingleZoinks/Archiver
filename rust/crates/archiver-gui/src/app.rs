@@ -572,7 +572,7 @@ impl ArchiverApp {
                     match merge_remote_history(&paths.history_log_path(), &items) {
                         Ok((added, enriched, _count, mut newest, search_vid_keys)) => {
                             // v2.2.1: Verify unindexed local history entries and prune deleted ones
-                            let mut map = load_history_map_dedup(&paths.history_log_path());
+                            let map = load_history_map_dedup(&paths.history_log_path());
                             let missing: Vec<String> = map
                                 .keys()
                                 .filter(|k| !search_vid_keys.contains(*k))
@@ -583,7 +583,8 @@ impl ArchiverApp {
                                     "Verifying local history...".into(),
                                 ));
                                 let tot_m = missing.len();
-                                let mut removed_any = false;
+                                let now_ts = chrono::Utc::now().timestamp() as f64;
+                                let mut deleted_keys = Vec::new();
                                 for (i, vk) in missing.iter().enumerate() {
                                     if i % 10 == 0 {
                                         let _ = tx.send(AppEvent::HistoryVerifyProgress(format!(
@@ -591,18 +592,31 @@ impl ArchiverApp {
                                         )));
                                     }
                                     if let Some(entry) = map.get(vk) {
-                                        let ident = format!("yt-archive-{}", entry.vid);
+                                        // Skip uploads newer than 1 hour so unindexed items are never pruned.
+                                        if entry.ts > 0.0 && (now_ts - entry.ts) < 3600.0 {
+                                            continue;
+                                        }
+                                        let ident = archiver_core::ledger::sanitize_identifier(&entry.vid);
                                         if matches!(ia.item_exists(&ident).await, Ok(false)) {
-                                            map.remove(vk);
-                                            removed_any = true;
+                                            deleted_keys.push(vk.clone());
                                         }
                                     }
                                 }
-                                if removed_any
-                                    && let Ok(new_newest) =
-                                        save_history_map(&paths.history_log_path(), &map)
-                                {
-                                    newest = new_newest;
+                                if !deleted_keys.is_empty() {
+                                    // Re-read before saving so concurrent uploads appended during checks are preserved.
+                                    let mut fresh_map = load_history_map_dedup(&paths.history_log_path());
+                                    let mut removed_any = false;
+                                    for k in &deleted_keys {
+                                        if fresh_map.remove(k).is_some() {
+                                            removed_any = true;
+                                        }
+                                    }
+                                    if removed_any
+                                        && let Ok(new_newest) =
+                                            save_history_map(&paths.history_log_path(), &fresh_map)
+                                    {
+                                        newest = new_newest;
+                                    }
                                 }
                             }
                             if newest > 0.0 {
@@ -719,7 +733,11 @@ impl ArchiverApp {
                 .await
             {
                 Ok((_total, items)) => {
-                    let mut existing_ids = archiver_core::ledger::read_ledger_ids(&ledger_path);
+                    let mut existing_sanitized: HashSet<String> =
+                        archiver_core::ledger::read_ledger_ids(&ledger_path)
+                            .into_iter()
+                            .map(|id| archiver_core::ledger::sanitize_identifier(&id))
+                            .collect();
                     let mut app_count = 0usize;
                     let mut legacy_count = 0usize;
                     let mut new_entries = Vec::new();
@@ -735,11 +753,13 @@ impl ArchiverApp {
                                 continue;
                             }
                             search_idents.insert(ident.to_string());
-                            let title = item
-                                .get("title")
-                                .and_then(Value::as_str)
-                                .unwrap_or("Unknown Title")
-                                .to_string();
+                            let raw_title =
+                                archiver_core::cache::value_to_single_string(item.get("title"));
+                            let title = if raw_title.is_empty() {
+                                "Unknown Title".to_string()
+                            } else {
+                                raw_title
+                            };
                             let tags: Vec<String> = match item.get("subject") {
                                 Some(Value::Array(arr)) => arr
                                     .iter()
@@ -751,13 +771,11 @@ impl ArchiverApp {
                                 }
                                 _ => Vec::new(),
                             };
-                            let mut date = item
-                                .get("publicdate")
-                                .or_else(|| item.get("addeddate"))
-                                .or_else(|| item.get("date"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
+                            let mut date = archiver_core::cache::value_to_single_string(
+                                item.get("publicdate")
+                                    .or_else(|| item.get("addeddate"))
+                                    .or_else(|| item.get("date")),
+                            );
                             if date.contains('T') {
                                 date = date.replace('T', " ").replace('Z', "");
                             }
@@ -768,19 +786,28 @@ impl ArchiverApp {
                             let (vid, source) = if is_app {
                                 app_count += 1;
                                 let v = ident[11..].to_string();
-                                if !v.is_empty() && !existing_ids.contains(&v) {
+                                let ident_key = ident.to_lowercase();
+                                if !v.is_empty() && !existing_sanitized.contains(&ident_key) {
                                     new_entries.push((v.clone(), title.clone()));
-                                    existing_ids.insert(v.clone());
+                                    existing_sanitized.insert(ident_key);
                                 }
                                 (v, "app".to_string())
                             } else {
                                 legacy_count += 1;
                                 (String::new(), "legacy".to_string())
                             };
-                            let (existing_pending, existing_state) = cache
-                                .get(ident)
-                                .map(|c| (c.derivation_pending, c.derivation_state.clone()))
-                                .unwrap_or((false, None));
+                            let (existing_pending, existing_state, existing_ledger, existing_updated) =
+                                cache
+                                    .get(ident)
+                                    .map(|c| {
+                                        (
+                                            c.derivation_pending,
+                                            c.derivation_state.clone(),
+                                            c.ledger.clone(),
+                                            c.last_updated.clone(),
+                                        )
+                                    })
+                                    .unwrap_or((false, None, String::new(), String::new()));
                             cache.insert(
                                 ident.to_string(),
                                 CachedItem {
@@ -791,10 +818,11 @@ impl ArchiverApp {
                                     language: lang,
                                     date,
                                     source,
+                                    ledger: existing_ledger,
                                     creator,
                                     derivation_pending: existing_pending,
                                     derivation_state: existing_state,
-                                    ..Default::default()
+                                    last_updated: existing_updated,
                                 },
                             );
                             count += 1;
@@ -1002,6 +1030,9 @@ impl ArchiverApp {
     }
 
     pub fn spawn_fetch_update_targets(&mut self) {
+        if self.updater.busy {
+            return;
+        }
         let repo = self.updater.repo_input.trim().to_string();
         if !repo.contains('/') {
             self.updater.status = "Please enter a valid GitHub repository (owner/repo).".into();
@@ -1340,6 +1371,8 @@ impl ArchiverApp {
                             self.updater.targets = targets;
                         }
                         Err(e) => {
+                            self.updater.targets.clear();
+                            self.updater.selected_idx = 0;
                             self.updater.status = format!("Notice: GitHub check: {e}");
                         }
                     }
