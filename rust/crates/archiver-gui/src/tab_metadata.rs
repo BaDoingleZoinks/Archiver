@@ -379,126 +379,154 @@ impl ArchiverApp {
                 let avail_w = ui.available_width();
                 let avail_h = ui.available_height().max(80.0);
                 ui.set_min_size(egui::vec2(avail_w, avail_h));
-                egui::ScrollArea::horizontal()
-                    .id_salt("meta_table_hscroll")
+
+                let scrollbar_w = ui.spacing().scroll.allocated_width();
+                let cell_margin_x = ui.visuals().table.cell_margin.sum().x;
+                let sep_w = ui
+                    .visuals()
+                    .table_resize_stroke()
+                    .width
+                    .max(ui.visuals().table.column_stroke.width);
+                let [sel_w, date_w, id_w, title_w, lang_w, tags_w, status_w, creator_w] =
+                    compute_meta_column_widths(avail_w, scrollbar_w, cell_margin_x, sep_w);
+
+                // Reset cached column widths whenever the panel width changes so columns
+                // automatically re-fit on window resize (while keeping border dragging intact).
+                let width_key = egui::Id::unique("meta_table_last_avail_w");
+                let prev_w = ui.data(|d| d.get_temp::<f32>(width_key));
+                let width_changed = prev_w.is_none_or(|p| (avail_w - p).abs() > 1.0);
+                if width_changed {
+                    ui.data_mut(|d| d.insert_temp(width_key, avail_w));
+                }
+
+                let sort_indicator = |col: SortColumn, active: SortColumn, rev: bool| {
+                    if col == active {
+                        if rev { " ▼" } else { " ▲" }
+                    } else {
+                        ""
+                    }
+                };
+                let active_col = self.meta_sort_col;
+                let active_rev = self.meta_sort_reverse;
+
+                let cell_label = |ui: &mut egui::Ui, text: &str| {
+                    let resp = ui.add(egui::Label::new(text).truncate());
+                    if !text.is_empty() && text != "—" {
+                        resp.on_hover_text(text);
+                    }
+                };
+
+                let table = TableBuilder::new(ui).id_salt("meta_table_autofit");
+                if width_changed {
+                    table.reset();
+                }
+                table
+                    .striped(true)
+                    .resizable(true)
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let sort_indicator = |col: SortColumn, active: SortColumn, rev: bool| {
-                            if col == active {
-                                if rev { " ▼" } else { " ▲" }
-                            } else {
-                                ""
+                    .max_scroll_height(avail_h)
+                    .sense(egui::Sense::click())
+                    .column(Column::exact(sel_w).resizable(false)) // sel
+                    .column(Column::initial(date_w).at_least(50.0).clip(true)) // date
+                    .column(Column::initial(id_w).at_least(50.0).clip(true)) // id
+                    .column(Column::initial(title_w).at_least(80.0).clip(true)) // title
+                    .column(Column::initial(lang_w).at_least(30.0).clip(true)) // lang
+                    .column(Column::initial(tags_w).at_least(65.0).clip(true)) // tags
+                    .column(Column::initial(status_w).at_least(50.0).clip(true)) // status
+                    .column(
+                        Column::remainder()
+                            .at_least(creator_w.min(50.0))
+                            .clip(true)
+                            .resizable(false),
+                    ) // creator (absorbs rounding so table stays flush with right edge)
+                    .header(24.0, |mut header| {
+                        header.col(|ui| {
+                            if ui.button("[✓]").clicked() {
+                                toggle_all_filtered = true;
                             }
-                        };
-                        let active_col = self.meta_sort_col;
-                        let active_rev = self.meta_sort_reverse;
-
-                        TableBuilder::new(ui)
-                            .striped(true)
-                            .resizable(true)
-                            .max_scroll_height(avail_h)
-                            .sense(egui::Sense::click())
-                            .column(Column::exact(42.0)) // sel
-                            .column(Column::initial(130.0).at_least(90.0)) // date
-                            .column(Column::initial(135.0).at_least(90.0)) // id
-                            .column(Column::initial(260.0).at_least(140.0)) // title
-                            .column(Column::initial(60.0).at_least(45.0)) // lang
-                            .column(Column::initial(220.0).at_least(120.0)) // tags
-                            .column(Column::initial(125.0).at_least(85.0)) // status
-                            .column(Column::initial(145.0).at_least(90.0)) // creator
-                            .header(24.0, |mut header| {
-                                header.col(|ui| {
-                                    if ui.button("[✓]").clicked() {
-                                        toggle_all_filtered = true;
-                                    }
-                                });
-                                for (label, col) in [
-                                    ("Archive Date", SortColumn::Date),
-                                    ("Identifier / ID", SortColumn::Id),
-                                    ("Title", SortColumn::Title),
-                                    ("Lang", SortColumn::Lang),
-                                    ("Current Subject Tags", SortColumn::Tags),
-                                    ("Status", SortColumn::Status),
-                                    ("Creator", SortColumn::Creator),
-                                ] {
-                                    header.col(|ui| {
-                                        let txt = format!(
-                                            "{label}{}",
-                                            sort_indicator(col, active_col, active_rev)
-                                        );
-                                        if ui
-                                            .add(
-                                                egui::Label::new(RichText::new(txt).strong())
-                                                    .sense(egui::Sense::click()),
-                                            )
-                                            .clicked()
-                                        {
-                                            clicked_sort = Some(col);
-                                        }
-                                    });
+                        });
+                        for (label, col) in [
+                            ("Archive Date", SortColumn::Date),
+                            ("Identifier / ID", SortColumn::Id),
+                            ("Title", SortColumn::Title),
+                            ("Lang", SortColumn::Lang),
+                            ("Current Subject Tags", SortColumn::Tags),
+                            ("Status", SortColumn::Status),
+                            ("Creator", SortColumn::Creator),
+                        ] {
+                            header.col(|ui| {
+                                let txt = format!(
+                                    "{label}{}",
+                                    sort_indicator(col, active_col, active_rev)
+                                );
+                                let resp = ui
+                                    .add(
+                                        egui::Label::new(RichText::new(txt).strong())
+                                            .truncate()
+                                            .sense(egui::Sense::click()),
+                                    )
+                                    .on_hover_text(label);
+                                if resp.clicked() {
+                                    clicked_sort = Some(col);
                                 }
-                            })
-                            .body(|body| {
-                                let row_count = self.meta_filtered_items.len();
-                                body.rows(24.0, row_count, |mut row| {
-                                    let idx = row.index();
-                                    let item = &self.meta_filtered_items[idx];
-                                    let ident = item.identifier.clone();
-                                    let is_checked = self.meta_selected_ids.contains(&ident);
-                                    let is_hl = self.meta_highlighted_ids.contains(&ident);
-                                    row.set_selected(is_hl);
-
-                                    row.col(|ui| {
-                                        let mut chk = is_checked;
-                                        if ui.checkbox(&mut chk, "").changed() {
-                                            checkbox_toggled = Some(ident.clone());
-                                        }
-                                    });
-                                    row.col(|ui| {
-                                        ui.label(&item.date);
-                                    });
-                                    row.col(|ui| {
-                                        let disp_id = if item.video_id.is_empty() {
-                                            &item.identifier
-                                        } else {
-                                            &item.video_id
-                                        };
-                                        ui.label(disp_id);
-                                    });
-                                    row.col(|ui| {
-                                        ui.label(&item.title);
-                                    });
-                                    row.col(|ui| {
-                                        ui.label(if item.language.is_empty() {
-                                            "—"
-                                        } else {
-                                            &item.language
-                                        });
-                                    });
-                                    row.col(|ui| {
-                                        let tags_s = if item.tags.is_empty() {
-                                            "—".to_string()
-                                        } else {
-                                            item.tags.join(", ")
-                                        };
-                                        ui.label(tags_s);
-                                    });
-                                    row.col(|ui| {
-                                        ui.label(&item.status);
-                                    });
-                                    row.col(|ui| {
-                                        ui.label(&item.creator);
-                                    });
-
-                                    let resp = row.response();
-                                    if resp.double_clicked() {
-                                        double_clicked_idx = Some(idx);
-                                    } else if resp.clicked() {
-                                        row_clicked =
-                                            Some((idx, mods.ctrl || mods.command, mods.shift));
-                                    }
-                                });
                             });
+                        }
+                    })
+                    .body(|body| {
+                        let row_count = self.meta_filtered_items.len();
+                        body.rows(24.0, row_count, |mut row| {
+                            let idx = row.index();
+                            let item = &self.meta_filtered_items[idx];
+                            let ident = item.identifier.clone();
+                            let is_checked = self.meta_selected_ids.contains(&ident);
+                            let is_hl = self.meta_highlighted_ids.contains(&ident);
+                            row.set_selected(is_hl);
+
+                            row.col(|ui| {
+                                let mut chk = is_checked;
+                                if ui.checkbox(&mut chk, "").changed() {
+                                    checkbox_toggled = Some(ident.clone());
+                                }
+                            });
+                            row.col(|ui| cell_label(ui, &item.date));
+                            row.col(|ui| {
+                                let disp_id = if item.video_id.is_empty() {
+                                    &item.identifier
+                                } else {
+                                    &item.video_id
+                                };
+                                cell_label(ui, disp_id);
+                            });
+                            row.col(|ui| cell_label(ui, &item.title));
+                            row.col(|ui| {
+                                cell_label(
+                                    ui,
+                                    if item.language.is_empty() {
+                                        "—"
+                                    } else {
+                                        &item.language
+                                    },
+                                );
+                            });
+                            row.col(|ui| {
+                                let tags_s = if item.tags.is_empty() {
+                                    "—".to_string()
+                                } else {
+                                    item.tags.join(", ")
+                                };
+                                cell_label(ui, &tags_s);
+                            });
+                            row.col(|ui| cell_label(ui, &item.status));
+                            row.col(|ui| cell_label(ui, &item.creator));
+
+                            let resp = row.response();
+                            if resp.double_clicked() {
+                                double_clicked_idx = Some(idx);
+                            } else if resp.clicked() {
+                                row_clicked =
+                                    Some((idx, mods.ctrl || mods.command, mods.shift));
+                            }
+                        });
                     });
             });
 
@@ -687,5 +715,100 @@ impl ArchiverApp {
                 }
             }
         }
+    }
+}
+
+/// Computes proportional column widths for the 8-column metadata table so the full
+/// table fits the current panel width cleanly from narrow (720px) to maximized windows.
+/// Order: `[sel, date, id, title, lang, tags, status, creator]`.
+fn compute_meta_column_widths(
+    avail_w: f32,
+    scrollbar_w: f32,
+    cell_margin_x: f32,
+    sep_w: f32,
+) -> [f32; 8] {
+    const SEL_W: f32 = 38.0;
+    const WEIGHTS: [f32; 7] = [0.130, 0.130, 0.265, 0.055, 0.200, 0.105, 0.115];
+    const MINS: [f32; 7] = [75.0, 70.0, 110.0, 36.0, 90.0, 68.0, 68.0];
+
+    let overhead = scrollbar_w + cell_margin_x * 8.0 + sep_w * 7.0;
+    let rem = (avail_w - overhead - SEL_W).max(200.0);
+    let min_sum: f32 = MINS.iter().sum();
+
+    let mut widths = [0.0f32; 7];
+    if rem <= min_sum {
+        for (w, weight) in widths.iter_mut().zip(WEIGHTS) {
+            *w = rem * weight;
+        }
+    } else {
+        let mut locked = [false; 7];
+        let mut remaining_w = rem;
+        let mut remaining_weight = 1.0f32;
+
+        loop {
+            let mut clamped_any = false;
+            for i in 0..7 {
+                if locked[i] {
+                    continue;
+                }
+                let share = remaining_w * (WEIGHTS[i] / remaining_weight);
+                if share < MINS[i] {
+                    widths[i] = MINS[i];
+                    locked[i] = true;
+                    remaining_w -= MINS[i];
+                    remaining_weight -= WEIGHTS[i];
+                    clamped_any = true;
+                }
+            }
+            if !clamped_any {
+                for i in 0..7 {
+                    if !locked[i] {
+                        widths[i] = remaining_w * (WEIGHTS[i] / remaining_weight);
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    [
+        SEL_W, widths[0], widths[1], widths[2], widths[3], widths[4], widths[5], widths[6],
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_meta_column_widths;
+
+    #[test]
+    fn meta_columns_fill_available_width_across_window_sizes() {
+        let scrollbar_w = 14.0;
+        let cell_margin_x = 8.0;
+        let sep_w = 1.0;
+        let overhead = scrollbar_w + cell_margin_x * 8.0 + sep_w * 7.0;
+
+        for avail_w in [720.0_f32, 920.0, 1280.0, 1920.0] {
+            let cols = compute_meta_column_widths(avail_w, scrollbar_w, cell_margin_x, sep_w);
+            let sum: f32 = cols.iter().sum();
+            let expected = avail_w - overhead;
+            assert!(
+                (sum - expected).abs() < 0.05,
+                "avail_w={avail_w}: sum={sum}, expected={expected}"
+            );
+            // Checkbox stays fixed; Title is widest; Lang is narrowest data column.
+            assert_eq!(cols[0], 38.0);
+            assert!(cols[3] > cols[5] && cols[5] > cols[4]);
+            // All readable minimums respected when space allows.
+            assert!(cols[1] >= 75.0 && cols[2] >= 70.0 && cols[3] >= 110.0 && cols[4] >= 36.0);
+            assert!(cols[5] >= 90.0 && cols[6] >= 68.0 && cols[7] >= 68.0);
+        }
+    }
+
+    #[test]
+    fn meta_columns_scale_gracefully_when_very_narrow() {
+        let cols = compute_meta_column_widths(420.0, 14.0, 8.0, 1.0);
+        let sum: f32 = cols.iter().sum();
+        assert!((sum - (420.0 - 85.0)).abs() < 0.05);
+        assert!(cols.iter().all(|w| *w > 0.0));
     }
 }
