@@ -105,11 +105,10 @@ impl ArchiverApp {
                                                     .color(Color32::from_rgb(217, 83, 79)),
                                             );
                                         }
-                                        let mut url_copy = pill.url.clone();
                                         let fw = ui.available_width().max(60.0);
                                         ui.add_sized(
                                             [fw, 20.0],
-                                            egui::TextEdit::singleline(&mut url_copy),
+                                            egui::TextEdit::singleline(&mut pill.url.as_str()),
                                         );
                                     });
                                     ui.add(
@@ -120,11 +119,10 @@ impl ArchiverApp {
                                         .wrap(),
                                     );
                                     if let Some(ref arch_url) = pill.archive_url {
-                                        let mut a_copy = arch_url.clone();
                                         let fw = ui.available_width().max(60.0);
                                         ui.add_sized(
                                             [fw, 20.0],
-                                            egui::TextEdit::singleline(&mut a_copy),
+                                            egui::TextEdit::singleline(&mut arch_url.as_str()),
                                         );
                                     }
                                 },

@@ -726,7 +726,7 @@ pub async fn run_metadata_jobs(
                 break;
             }
             match ia.modify_metadata(&creds, ident, &patch_fields, -5).await {
-                Ok(resp) if resp.status.is_success() => {
+                Ok(resp) if ia_response_succeeded(resp.status.is_success(), &resp.body) => {
                     success_count += 1;
                     let now_str = format_epoch_local(Utc::now().timestamp() as f64);
                     {
@@ -899,7 +899,7 @@ pub async fn run_bulk_derivation(
         });
 
         match ia.submit_derive_task(&creds, ident).await {
-            Ok(resp) if resp.status.is_success() || resp.body.to_lowercase().contains("success") => {
+            Ok(resp) if ia_response_succeeded(resp.status.is_success(), &resp.body) => {
                 success_count += 1;
                 {
                     let mut cache = cache_arc.lock().unwrap();
@@ -953,6 +953,19 @@ pub async fn run_bulk_derivation(
         fail_count,
         was_stopped,
     });
+}
+
+/// Returns true only when HTTP succeeded (2xx) and any JSON body does not report `"success": false`.
+fn ia_response_succeeded(status_ok: bool, body: &str) -> bool {
+    if !status_ok {
+        return false;
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body)
+        && v.get("success").and_then(serde_json::Value::as_bool) == Some(false)
+    {
+        return false;
+    }
+    true
 }
 
 /// Background Auto-Derivation Engine loop (v2.2.1): verifies queued items and queues pending ones.
@@ -1030,7 +1043,7 @@ pub async fn run_auto_derive_daemon(
                 break;
             }
             match ia.submit_derive_task(&creds, &ident).await {
-                Ok(resp) if resp.status.is_success() || resp.body.to_lowercase().contains("success") => {
+                Ok(resp) if ia_response_succeeded(resp.status.is_success(), &resp.body) => {
                     {
                         let mut cache = cache_arc.lock().unwrap();
                         if let Some(c) = cache.get_mut(&ident) {
@@ -1211,5 +1224,14 @@ mod tests {
             logs.iter().any(|l| l.contains("video file is missing")),
             "expected graceful missing-video message, got: {logs:?}"
         );
+    }
+
+    #[test]
+    fn ia_response_succeeded_rejects_json_false_and_non_2xx() {
+        assert!(ia_response_succeeded(true, r#"{"success": true}"#));
+        assert!(ia_response_succeeded(true, "success: derived"));
+        assert!(!ia_response_succeeded(true, r#"{"success": false, "error": "locked"}"#));
+        assert!(!ia_response_succeeded(false, r#"{"success": false}"#));
+        assert!(!ia_response_succeeded(false, r#"{"success": true}"#));
     }
 }

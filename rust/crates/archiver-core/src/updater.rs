@@ -110,7 +110,12 @@ impl UpdaterClient {
         if !r.contains('/') || b.is_empty() {
             return None;
         }
-        let url = format!("{}/{r}/{b}/rust/Cargo.toml", self.raw_base);
+        let encoded_branch = b
+            .split('/')
+            .map(|seg| urlencoding::encode(seg).into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        let url = format!("{}/{r}/{encoded_branch}/rust/Cargo.toml", self.raw_base);
         let resp = self
             .http
             .get(&url)
@@ -157,20 +162,21 @@ impl UpdaterClient {
                     let tag = rel.get("tag_name").and_then(Value::as_str).unwrap_or("").trim();
                     let name = rel.get("name").and_then(Value::as_str).unwrap_or("").trim();
                     if let Some(ver) = extract_semver_label(name).or_else(|| extract_semver_label(tag)) {
-                        return Ok(Some(ver));
+                        if is_newer_version(&ver, crate::APP_VERSION) {
+                            return Ok(Some(ver));
+                        }
+                        return Ok(None);
                     }
-                    if !tag.is_empty() {
+                    if !tag.is_empty() && is_newer_version(tag, crate::APP_VERSION) {
                         return Ok(Some(tag.to_string()));
                     }
                 }
             }
         }
-        if let Some(branch_ver) = self.fetch_branch_cargo_version(r, b).await {
-            let clean_b = branch_ver.trim_start_matches('v').trim();
-            let clean_c = crate::APP_VERSION.trim_start_matches('v').trim();
-            if !clean_b.is_empty() && clean_b != clean_c {
-                return Ok(Some(format!("v{clean_b}")));
-            }
+        if let Some(branch_ver) = self.fetch_branch_cargo_version(r, b).await
+            && is_newer_version(&branch_ver, crate::APP_VERSION)
+        {
+            return Ok(Some(format!("v{}", branch_ver.trim_start_matches('v').trim())));
         }
         Ok(None)
     }
@@ -499,9 +505,36 @@ impl UpdaterClient {
 }
 
 pub fn parse_cargo_toml_version(toml_text: &str) -> Option<String> {
+    static SECTION_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static VER_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let section_re = SECTION_RE.get_or_init(|| {
+        regex::Regex::new(r#"(?ms)^\[workspace\.package\]\s*(.*?)(?:^\[|\z)"#).unwrap()
+    });
+    let ver_re = VER_RE.get_or_init(|| regex::Regex::new(r#"(?m)^version\s*=\s*"([^"]+)""#).unwrap());
+    if let Some(sec) = section_re.captures(toml_text)
+        && let Some(c) = ver_re.captures(&sec[1])
+    {
+        return Some(c[1].trim().to_string());
+    }
+    ver_re.captures(toml_text).map(|c| c[1].trim().to_string())
+}
+
+pub fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = RE.get_or_init(|| regex::Regex::new(r#"(?m)^version\s*=\s*"([^"]+)""#).unwrap());
-    re.captures(toml_text).map(|c| c[1].trim().to_string())
+    let re = RE.get_or_init(|| regex::Regex::new(r"(\d+)\.(\d+)\.(\d+)").unwrap());
+    let caps = re.captures(raw)?;
+    Some((
+        caps[1].parse().ok()?,
+        caps[2].parse().ok()?,
+        caps[3].parse().ok()?,
+    ))
+}
+
+pub fn is_newer_version(candidate: &str, current: &str) -> bool {
+    match (parse_semver_tuple(candidate), parse_semver_tuple(current)) {
+        (Some(cand), Some(cur)) => cand > cur,
+        _ => false,
+    }
 }
 
 fn extract_semver_label(text: &str) -> Option<String> {
@@ -619,7 +652,7 @@ pub fn list_local_builds(builds_dir: &Path) -> Vec<PathBuf> {
 }
 
 fn timestamped_backup_path(builds_dir: &Path) -> PathBuf {
-    let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+    let ts = chrono::Local::now().format("%Y%m%d_%H%M%S_%3f");
     builds_dir.join(format!("TheArchiver_v{}_{ts}.exe.bak", crate::APP_VERSION))
 }
 
@@ -663,6 +696,7 @@ pub fn restore_local_build(
         fs::rename(current_exe, &archive_curr)?;
     }
     if let Err(e) = fs::rename(&temp_new, current_exe) {
+        let _ = fs::remove_file(&temp_new);
         if archive_curr.exists() && !current_exe.exists() {
             let _ = fs::rename(&archive_curr, current_exe);
         }
@@ -888,5 +922,17 @@ mod tests {
             Some("https://example.com/rust.zip")
         );
         assert!(targets.iter().any(|t| t.is_commit && t.sha == "abc1234"));
+    }
+
+    #[test]
+    fn semver_and_cargo_version_helpers_are_accurate() {
+        assert!(is_newer_version("v2.2.2", "2.2.1"));
+        assert!(is_newer_version("2.10.0", "2.2.1"));
+        assert!(!is_newer_version("v2.2.1", "2.2.1"));
+        assert!(!is_newer_version("v1.8.2", "2.2.1"));
+        assert!(!is_newer_version("rust-latest", "2.2.1"));
+
+        let toml = "[package]\nversion = \"0.1.0\"\n\n[workspace.package]\nversion = \"2.4.0\"\n";
+        assert_eq!(parse_cargo_toml_version(toml).as_deref(), Some("2.4.0"));
     }
 }

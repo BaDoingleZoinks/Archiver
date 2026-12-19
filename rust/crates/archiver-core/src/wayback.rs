@@ -115,7 +115,7 @@ impl WaybackClient {
                                 .and_then(|c| c.get("timestamp"))
                                 .and_then(Value::as_str)
                                 .unwrap_or("");
-                            if ts.len() >= 8 {
+                            if ts.len() >= 8 && ts.bytes().take(8).all(|b| b.is_ascii_digit()) {
                                 let formatted = format!("{}-{}-{}", &ts[0..4], &ts[4..6], &ts[6..8]);
                                 (format!("Last archived: {formatted}"), StatusColor::Green)
                             } else {

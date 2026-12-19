@@ -93,7 +93,12 @@ pub fn load_history_map_dedup(path: &Path) -> HashMap<String, HistoryEntry> {
             continue;
         }
         let date_str = parts[0].trim_matches(|c| c == '[' || c == ']').to_string();
-        let ts = parts[1].trim().parse::<f64>().unwrap_or(0.0);
+        let ts = parts[1]
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
         let raw_vid = parts[2].trim().to_string();
         let raw_title = parts[3].trim().to_string();
         let raw_ledger = parts.get(4).map(|s| s.trim().to_string()).unwrap_or_default();
@@ -131,13 +136,15 @@ pub fn last_local_upload_time(path: &Path) -> f64 {
         .find(|l| !l.trim().is_empty())
         .and_then(|last| {
             let parts: Vec<&str> = last.trim().split(" | ").collect();
-            parts.get(1)?.trim().parse::<f64>().ok()
+            parts.get(1)?.trim().parse::<f64>().ok().filter(|v| v.is_finite())
         })
         .unwrap_or(0.0)
 }
 
 pub fn append_history_entry(path: &Path, entry: &HistoryEntry) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
     let mut f = OpenOptions::new().create(true).append(true).open(path)?;
@@ -233,9 +240,11 @@ pub fn merge_remote_history(
     }
 
     let mut sorted: Vec<HistoryEntry> = existing.into_values().collect();
-    sorted.sort_by(|a, b| a.ts.partial_cmp(&b.ts).unwrap_or(std::cmp::Ordering::Equal));
+    sorted.sort_by(|a, b| a.ts.total_cmp(&b.ts));
 
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
     let mut buf = String::new();
@@ -257,8 +266,10 @@ pub fn merge_remote_history(
 
 pub fn save_history_map(path: &Path, map: &HashMap<String, HistoryEntry>) -> std::io::Result<f64> {
     let mut sorted: Vec<&HistoryEntry> = map.values().collect();
-    sorted.sort_by(|a, b| a.ts.partial_cmp(&b.ts).unwrap_or(std::cmp::Ordering::Equal));
-    if let Some(parent) = path.parent() {
+    sorted.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
     let mut buf = String::new();

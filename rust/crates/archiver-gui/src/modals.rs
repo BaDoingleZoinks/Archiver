@@ -302,9 +302,7 @@ impl ArchiverApp {
                 if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     cancel = true;
                 }
-                if ui.button("Apply Changes to Archive.org").clicked()
-                    || ui.input(|i| i.key_pressed(egui::Key::Enter))
-                {
+                if ui.button("Apply Changes to Archive.org").clicked() {
                     apply = true;
                 }
             });
@@ -382,17 +380,17 @@ impl ArchiverApp {
                     if self.updater.branch_input != prev_branch {
                         branch_changed = true;
                     }
-                    let (hint, hint_color) = if self.updater.branch_input == "rust" {
+                    let (hint, hint_color) = if self.updater.branch_input.eq_ignore_ascii_case("rust") {
                         ("✓ Matching branch for this Rust app", Color32::from_rgb(40, 167, 69))
-                    } else if self.updater.branch_input == "main" {
+                    } else if self.updater.branch_input.eq_ignore_ascii_case("main") {
                         ("Python branch", Color32::from_rgb(230, 126, 34))
                     } else {
                         ("Custom branch", Color32::from_rgb(230, 126, 34))
                     };
                     ui.label(RichText::new(hint).small().color(hint_color));
                 });
-                if self.updater.branch_input != "rust" {
-                    let warn_msg = if self.updater.branch_input == "main" {
+                if !self.updater.branch_input.eq_ignore_ascii_case("rust") {
+                    let warn_msg = if self.updater.branch_input.eq_ignore_ascii_case("main") {
                         "⚠ Wrong branch for this app: 'main' is the Python version. Switch back to 'rust' to update this Rust app."
                             .to_string()
                     } else {
@@ -578,7 +576,7 @@ impl ArchiverApp {
                 title: "Confirm Update".into(),
                 message: format!(
                     "Switch / Update The Archiver to:\n\n{}\n\n\
-                     Your current binary will be verified by SHA-256 and backed up to TheArchiver.exe.bak so you can roll back anytime.\n\nProceed?",
+                     Your current binary will be verified by SHA-256 and backed up inside local_builds/ so you can roll back anytime.\n\nProceed?",
                     target.display_key
                 ),
                 action: ConfirmAction::ConfirmApplyUpdate(target),

@@ -344,18 +344,23 @@ impl AppSettings {
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!(
-        "{}.tmp",
-        path.extension().and_then(|e| e.to_str()).unwrap_or("dat")
-    ));
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let pid = std::process::id();
+    let tmp = path.with_file_name(format!(".{name}.{pid}.tmp"));
     fs::write(&tmp, bytes)?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    fs::rename(&tmp, path)
+    Ok(())
 }
 
 pub fn extract_url_from_preset(raw: &str) -> String {
@@ -676,5 +681,14 @@ mod tests {
         let reloaded = load_ia_credentials_from(&ini_path);
         assert_eq!(reloaded.access, "NEW_ACCESS_9999");
         assert_eq!(reloaded.screenname, "tester");
+    }
+
+    #[test]
+    fn atomic_write_replaces_existing_file_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("data.json");
+        fs::write(&target, b"old").unwrap();
+        atomic_write(&target, b"new-content").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new-content");
     }
 }

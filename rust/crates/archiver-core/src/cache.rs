@@ -163,7 +163,12 @@ pub fn build_table_items(cache: &MetadataCache, history_path: &Path) -> Vec<Meta
             let parts: Vec<&str> = line.trim().split(" | ").collect();
             if parts.len() >= 4 {
                 let date_str = parts[0].trim_matches(|c| c == '[' || c == ']').to_string();
-                let epoch = parts[1].trim().parse::<f64>().unwrap_or(0.0);
+                let epoch = parts[1]
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0);
                 let vid = parts[2].trim().to_string();
                 let hist_ident = sanitize_identifier(&vid);
                 history_map.insert(hist_ident, (date_str, epoch, vid));
@@ -266,10 +271,7 @@ pub fn sort_table_items(
             SortColumn::Sel => selected_ids
                 .contains(&a.identifier)
                 .cmp(&selected_ids.contains(&b.identifier)),
-            SortColumn::Date => a
-                .timestamp
-                .partial_cmp(&b.timestamp)
-                .unwrap_or(std::cmp::Ordering::Equal),
+            SortColumn::Date => a.timestamp.total_cmp(&b.timestamp),
             SortColumn::Id => {
                 let ak = if a.video_id.is_empty() { &a.identifier } else { &a.video_id };
                 let bk = if b.video_id.is_empty() { &b.identifier } else { &b.video_id };

@@ -61,13 +61,18 @@ pub struct ModifyOutcome {
     pub body: String,
 }
 
-/// Encodes non-ASCII or multiline header values using Archive.org's `uri(...)` convention.
+/// Encodes non-ASCII, multiline, or control-character header values using Archive.org's `uri(...)` convention.
 pub fn encode_ia_meta_value(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.is_ascii() && !trimmed.contains('\n') && !trimmed.contains('\r') {
+    let has_ctrl = trimmed.bytes().any(|b| b < 0x20 || b == 0x7f);
+    if trimmed.is_ascii() && !has_ctrl {
         trimmed.to_string()
     } else {
-        format!("uri({})", urlencoding::encode(trimmed))
+        let cleaned: String = trimmed
+            .chars()
+            .filter(|&c| c == '\n' || c == '\r' || c == '\t' || !c.is_control())
+            .collect();
+        format!("uri({})", urlencoding::encode(&cleaned))
     }
 }
 
@@ -654,5 +659,11 @@ mod tests {
         assert!(post_body.contains("replace"));
         assert!(post_body.contains("remove"));
         assert!(post_body.contains("add"));
+    }
+
+    #[test]
+    fn encode_meta_value_strips_control_chars() {
+        let out = encode_ia_meta_value("hello\x00world\x07!");
+        assert_eq!(out, "uri(helloworld%21)");
     }
 }

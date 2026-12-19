@@ -238,7 +238,11 @@ pub fn parse_import_plan(path: &Path, cache: &MetadataCache) -> Result<ImportPla
         let cur_set: HashSet<&str> = current.tags.iter().map(String::as_str).collect();
         let new_set: HashSet<&str> = new_tags.iter().map(String::as_str).collect();
 
-        let update_tags = row.contains_key("tags") && cur_set != new_set;
+        let tags_present_valid = matches!(
+            row.get("tags"),
+            Some(Value::Array(_)) | Some(Value::String(_))
+        );
+        let update_tags = tags_present_valid && cur_set != new_set;
         let update_lang = !new_lang.is_empty() && new_lang != current.language;
         let update_title = !new_title.is_empty() && new_title != current.title;
 
@@ -329,6 +333,16 @@ mod tests {
         assert!(!plan.jobs[0].update_lang); // null -> ""
         assert!(plan.jobs[1].update_lang); // 123 -> "123"
         assert_eq!(plan.jobs[1].new_lang, "123");
+
+        let null_tags_path = dir.path().join("null_tags.json");
+        let first_id = cache.keys().next().unwrap().clone();
+        fs::write(
+            &null_tags_path,
+            format!(r#"[{{"identifier": "{first_id}", "tags": null}}]"#),
+        )
+        .unwrap();
+        let null_plan = parse_import_plan(&null_tags_path, &cache).unwrap();
+        assert!(null_plan.jobs.is_empty(), "tags: null must not wipe tags");
     }
 
     #[test]

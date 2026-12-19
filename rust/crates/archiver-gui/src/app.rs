@@ -287,7 +287,9 @@ impl ArchiverApp {
             log_sub_tab: LogSubTab::Activity,
             update_btn_text: "Check for Updates / Sync".into(),
             ia_status_text: "IA Status: Unknown".into(),
-            last_ia_status_check: Instant::now() - Duration::from_secs(310),
+            last_ia_status_check: Instant::now()
+                .checked_sub(Duration::from_secs(310))
+                .unwrap_or_else(Instant::now),
             dark_applied: None,
             first_frame: true,
             flash_requested: false,
@@ -302,7 +304,9 @@ impl ArchiverApp {
             history_syncing: false,
             cache_arc,
             remote_ts_arc,
-            last_remote_check: Instant::now() - Duration::from_secs(130),
+            last_remote_check: Instant::now()
+                .checked_sub(Duration::from_secs(130))
+                .unwrap_or_else(Instant::now),
             last_local_log_ts,
             wiki_url: String::new(),
             wayback_fetching: false,
@@ -398,6 +402,14 @@ impl ArchiverApp {
             &self.meta_selected_ids,
         );
         self.meta_all_items = items;
+        let valid_ids: HashSet<String> = self
+            .meta_all_items
+            .iter()
+            .map(|it| it.identifier.clone())
+            .collect();
+        self.meta_selected_ids.retain(|id| valid_ids.contains(id));
+        self.meta_highlighted_ids
+            .retain(|id| valid_ids.contains(id));
         self.refilter_metadata_items();
     }
 
@@ -407,6 +419,7 @@ impl ArchiverApp {
             &self.meta_search,
             self.meta_source_filter,
         );
+        self.meta_last_clicked_idx = None;
     }
 
     pub fn resort_metadata_items(&mut self, col: SortColumn) {
@@ -459,12 +472,10 @@ impl ArchiverApp {
             let Ok(client) = UpdaterClient::new() else {
                 return;
             };
-            if let Ok(Some(tag)) = client.fetch_latest_release_tag(&repo, &branch).await {
-                let clean_tag = tag.trim_start_matches('v').trim();
-                let clean_cur = APP_VERSION.trim_start_matches('v').trim();
-                if !clean_tag.is_empty() && clean_tag != clean_cur {
-                    let _ = tx.send(AppEvent::UpdateBadge(format!("Update Available ({tag})")));
-                }
+            if let Ok(Some(tag)) = client.fetch_latest_release_tag(&repo, &branch).await
+                && archiver_core::updater::is_newer_version(&tag, APP_VERSION)
+            {
+                let _ = tx.send(AppEvent::UpdateBadge(format!("Update Available ({tag})")));
             }
         });
     }

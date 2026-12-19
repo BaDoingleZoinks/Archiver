@@ -61,7 +61,7 @@ try {
     # Bundle ffmpeg.exe (imageio-ffmpeg if present, else BtbN release)
     $ffmpegDest = Join-Path $binDir "ffmpeg.exe"
     $localFfmpeg = (Get-Command ffmpeg.exe -ErrorAction SilentlyContinue).Source
-    if (-not $localFfmpeg) {
+    if (-not $localFfmpeg -and (Get-Command python -ErrorAction SilentlyContinue)) {
         $pyFfmpeg = python -c "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())" 2>$null
         if ($LASTEXITCODE -eq 0 -and $pyFfmpeg -and (Test-Path $pyFfmpeg)) {
             $localFfmpeg = $pyFfmpeg.Trim()

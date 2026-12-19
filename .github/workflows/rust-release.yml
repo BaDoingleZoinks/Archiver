@@ -61,6 +61,15 @@ jobs:
               --title "The Archiver Rust v$ver ($shortSha)" `
               --notes $notes
           }
+          # Remove any stale versioned zips from rust-latest so only the newest build is attached.
+          $existingAssets = gh release view rust-latest --json assets -q ".assets[].name"
+          if ($LASTEXITCODE -eq 0 -and $existingAssets) {
+            foreach ($asset in $existingAssets) {
+              if ($asset -like "TheArchiver-*.zip" -and $asset -ne $zip.Name) {
+                gh release delete-asset rust-latest $asset --yes
+              }
+            }
+          }
           gh release upload rust-latest "$($zip.FullName)" "$sums" --clobber
 
       - name: Publish tagged Rust prerelease
