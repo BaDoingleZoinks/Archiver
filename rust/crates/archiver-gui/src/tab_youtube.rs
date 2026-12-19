@@ -42,7 +42,7 @@ impl ArchiverApp {
     pub fn render_youtube_tab(&mut self, ui: &mut egui::Ui) {
         let total_w = ui.available_width();
         let total_h = ui.available_height();
-        let label_w = if total_w < 780.0 { 150.0 } else { 195.0 };
+        let label_w = if total_w < 780.0 { 185.0 } else { 195.0 };
 
         // Top section scrolls gently ONLY when window height becomes too short,
         // keeping the Log/History area guaranteed usable inside the frame.
@@ -118,7 +118,11 @@ impl ArchiverApp {
                             if ui.button("Rename").clicked() {
                                 let val = self.settings.url.trim().to_string();
                                 if self.settings.url_presets.contains(&val) {
-                                    let init = val.split(" (").next().unwrap_or("").to_string();
+                                    let init = val
+                                        .rsplit_once(" (")
+                                        .map(|(t, _)| t)
+                                        .unwrap_or(val.as_str())
+                                        .to_string();
                                     self.dialogs.push_back(DialogKind::Prompt {
                                         title: "Rename Preset".into(),
                                         label: "Enter new name for this playlist:".into(),
@@ -136,7 +140,8 @@ impl ArchiverApp {
                                 .add_enabled(!self.url_preset_fetching, egui::Button::new(save_lbl))
                                 .clicked()
                             {
-                                let val = self.settings.url.trim().to_string();
+                                let raw = self.settings.url.trim().to_string();
+                                let val = extract_url_from_preset(&raw);
                                 if !val.is_empty() {
                                     if let Some(ref ytdlp) = self.sidecars.ytdlp {
                                         self.url_preset_fetching = true;
@@ -357,7 +362,7 @@ impl ArchiverApp {
 
                     // Row 8: Active Ledger (dropdown + wrapping buttons so narrow windows never clip!)
                     form_row(ui, label_w, "Active Ledger:", |ui| {
-                        ui.add_enabled_ui(!self.pipeline_running, |ui| {
+                        ui.add_enabled_ui(!self.pipeline_running && !self.meta_syncing, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 let keys: Vec<String> =
                                     self.settings.ledger_presets.keys().cloned().collect();
@@ -510,7 +515,10 @@ impl ArchiverApp {
                         "Pause"
                     };
                     if ui
-                        .add_enabled(self.pipeline_running, egui::Button::new(pause_lbl))
+                        .add_enabled(
+                            self.pipeline_running && !self.pipeline_stopping,
+                            egui::Button::new(pause_lbl),
+                        )
                         .clicked()
                         && let Some(ref ctrl) = self.pipeline_control
                     {
@@ -526,9 +534,13 @@ impl ArchiverApp {
                     }
 
                     if ui
-                        .add_enabled(self.pipeline_running, egui::Button::new("Stop"))
+                        .add_enabled(
+                            self.pipeline_running && !self.pipeline_stopping,
+                            egui::Button::new("Stop"),
+                        )
                         .clicked()
                     {
+                        self.pipeline_stopping = true;
                         self.log_append("\n=== Stop Requested ===");
                         self.log_append("Terminating current tasks and stopping pipeline...");
                         if let Some(ref ctrl) = self.pipeline_control {
@@ -687,6 +699,22 @@ impl ArchiverApp {
             });
             return;
         };
+        if self.sidecars.ffmpeg.is_none() {
+            self.dialogs.push_back(DialogKind::Error {
+                title: "ffmpeg Missing".into(),
+                message: "ffmpeg.exe was not found (required to merge video and audio into MP4). Click 'Download Missing Helpers' above first."
+                    .into(),
+            });
+            return;
+        }
+        let dl_dir = self.settings.download_dir.trim();
+        if dl_dir.is_empty() {
+            self.dialogs.push_back(DialogKind::Info {
+                title: "Input Error".into(),
+                message: "Please choose a valid Download Directory before archiving.".into(),
+            });
+            return;
+        }
         if !self.creds.has_s3_keys() {
             self.dialogs.push_back(DialogKind::Info {
                 title: "IA Account Required".into(),
@@ -720,13 +748,14 @@ impl ArchiverApp {
             paused_tx,
         });
         self.pipeline_running = true;
+        self.pipeline_stopping = false;
         self.pipeline_paused = false;
 
         let cfg = PipelineConfig {
             url: url.clone(),
             tags_str: self.settings.tags.trim().to_string(),
             max_resolution: self.settings.max_resolution.clone(),
-            base_dir: PathBuf::from(self.settings.download_dir.trim()),
+            base_dir: PathBuf::from(dl_dir),
             keep_files: self.settings.keep_files,
             prevent_sleep: self.settings.prevent_sleep,
             delay_minutes,
@@ -779,7 +808,20 @@ impl ArchiverApp {
                     return;
                 }
                 Err(e) => {
-                    let _ = tx.send(AppEvent::Log(format!("Pre-check error: {e}")));
+                    let err_txt = e.to_string();
+                    let _ = tx.send(AppEvent::Log(format!("[yt-dlp Pre-check Error] {err_txt}")));
+                    if let Some(diag) = archiver_core::sidecar::detect_ytdlp_diagnostic(&err_txt) {
+                        let _ = tx.send(AppEvent::Log(format!("\n{diag}\n")));
+                    }
+                    let _ = tx.send(AppEvent::WarningDialog {
+                        title: "Pre-check Failed".into(),
+                        message: format!(
+                            "Could not check the URL with yt-dlp:\n\n{}\n\nSee Activity Log for details.",
+                            err_txt.chars().take(240).collect::<String>()
+                        ),
+                    });
+                    let _ = tx.send(AppEvent::PipelineFinished);
+                    return;
                 }
                 Ok((true, _)) => {}
             }

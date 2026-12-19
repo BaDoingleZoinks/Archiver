@@ -1,7 +1,6 @@
 use crate::config::{format_for_resolution, AppPaths};
 use reqwest::Client;
 use std::fs::{self, File};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -41,11 +40,14 @@ impl SidecarStatus {
 }
 
 pub fn discover_sidecars(paths: &AppPaths) -> SidecarStatus {
-    let ytdlp = find_binary(paths, &["yt-dlp.exe", "yt-dlp"]);
-    let ffmpeg = find_binary(paths, &["ffmpeg.exe", "ffmpeg"]);
-    let js_runtime = find_binary(paths, &["deno.exe", "deno"])
+    let ytdlp = find_binary(paths, if cfg!(windows) { &["yt-dlp.exe"] } else { &["yt-dlp"] });
+    let ffmpeg = find_binary(paths, if cfg!(windows) { &["ffmpeg.exe"] } else { &["ffmpeg"] });
+    let js_runtime = find_binary(paths, if cfg!(windows) { &["deno.exe"] } else { &["deno"] })
         .map(|p| ("deno", p))
-        .or_else(|| find_binary(paths, &["node.exe", "node"]).map(|p| ("node", p)));
+        .or_else(|| {
+            find_binary(paths, if cfg!(windows) { &["node.exe"] } else { &["node"] })
+                .map(|p| ("node", p))
+        });
     SidecarStatus {
         ytdlp,
         ffmpeg,
@@ -123,16 +125,27 @@ pub fn build_ytdlp_command(
 
     let cookies = cookies_input.trim();
     if !cookies.is_empty() {
-        let is_file = Path::new(cookies).is_file() || cookies.to_lowercase().ends_with(".txt");
-        if is_file {
+        let lower = cookies.to_lowercase();
+        let looks_like_path = cookies.contains('/')
+            || cookies.contains('\\')
+            || lower.ends_with(".txt");
+        if looks_like_path {
             cmd.args(["--cookies", cookies]);
         } else {
-            cmd.args(["--cookies-from-browser", &cookies.to_lowercase()]);
+            cmd.args(["--cookies-from-browser", &lower]);
         }
-        let runtime_name = js_runtime.map(|(n, _)| n).unwrap_or("node");
+    }
+    if let Some((runtime_name, runtime_path)) = js_runtime {
         cmd.args([
             "--js-runtimes",
-            runtime_name,
+            &format!("{runtime_name}:{}", runtime_path.display()),
+            "--remote-components",
+            "ejs:github",
+        ]);
+    } else if !cookies.is_empty() {
+        cmd.args([
+            "--js-runtimes",
+            "node",
             "--remote-components",
             "ejs:github",
         ]);
@@ -168,13 +181,31 @@ pub fn detect_ytdlp_diagnostic(line: &str) -> Option<&'static str> {
 
 pub async fn fetch_playlist_title(ytdlp_path: &Path, url: &str) -> Result<String, SidecarError> {
     let mut cmd = Command::new(ytdlp_path);
-    cmd.args(["--print", "%(playlist_title)s", "--playlist-items", "1", url])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args([
+        "--flat-playlist",
+        "--print",
+        "%(playlist_title)s",
+        "--playlist-items",
+        "1",
+        url,
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let out = cmd.output().await?;
+    let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+        .await
+        .map_err(|_| SidecarError::NotFound("Timed out while reading playlist title.".into()))??;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(SidecarError::NotFound(if stderr.is_empty() {
+            "yt-dlp failed to read playlist title.".into()
+        } else {
+            stderr
+        }));
+    }
     let title = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if title.is_empty() || title == "NA" {
         Ok("Unknown Playlist".to_string())
@@ -202,11 +233,14 @@ pub async fn precheck_url_has_items(
     cmd.args(["--flat-playlist", "--print", "%(id)s", "--playlist-items", "1"]);
     let cookies = cookies_input.trim();
     if !cookies.is_empty() {
-        let is_file = Path::new(cookies).is_file() || cookies.to_lowercase().ends_with(".txt");
-        if is_file {
+        let lower = cookies.to_lowercase();
+        let looks_like_path = cookies.contains('/')
+            || cookies.contains('\\')
+            || lower.ends_with(".txt");
+        if looks_like_path {
             cmd.args(["--cookies", cookies]);
         } else {
-            cmd.args(["--cookies-from-browser", &cookies.to_lowercase()]);
+            cmd.args(["--cookies-from-browser", &lower]);
         }
     }
     cmd.arg(url)
@@ -216,9 +250,18 @@ pub async fn precheck_url_has_items(
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let out = cmd.output().await?;
+    let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+        .await
+        .map_err(|_| SidecarError::NotFound("Timed out while pre-checking URL.".into()))??;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !out.status.success() && stdout.trim().is_empty() {
+        return Err(SidecarError::NotFound(if stderr.is_empty() {
+            "yt-dlp pre-check failed.".into()
+        } else {
+            stderr
+        }));
+    }
     Ok((!stdout.trim().is_empty(), stderr))
 }
 
@@ -228,6 +271,12 @@ pub async fn download_missing_sidecars(
     paths: &AppPaths,
     mut on_progress: impl FnMut(&str),
 ) -> Result<String, SidecarError> {
+    if !cfg!(windows) {
+        return Err(SidecarError::NotFound(
+            "Automatic helper download currently supports Windows x64 only. Please install yt-dlp and ffmpeg via your package manager.".into(),
+        ));
+    }
+
     let status = discover_sidecars(paths);
     let dest = paths.bin_dir();
     fs::create_dir_all(&dest)?;
@@ -250,44 +299,66 @@ pub async fn download_missing_sidecars(
             .bytes()
             .await?;
         let target = dest.join("yt-dlp.exe");
-        fs::write(&target, &bytes)?;
+        crate::config::atomic_write(&target, &bytes)?;
         installed.push("yt-dlp.exe");
     }
 
     if status.ffmpeg.is_none() {
         on_progress("Downloading ffmpeg.exe (this may take a moment)...");
-        let bytes = client
+        struct TempZipGuard(PathBuf);
+        impl Drop for TempZipGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let zip_path = dest.join("ffmpeg-download.zip");
+        let _zip_guard = TempZipGuard(zip_path.clone());
+        let mut resp = client
             .get(FFMPEG_WIN_ZIP_URL)
             .timeout(Duration::from_secs(300))
             .send()
             .await?
-            .error_for_status()?
-            .bytes()
-            .await?;
-        let zip_path = dest.join("ffmpeg-download.zip");
-        fs::write(&zip_path, &bytes)?;
-        on_progress("Extracting ffmpeg.exe...");
-
-        let file = File::open(&zip_path)?;
-        let mut archive = zip::ZipArchive::new(file)?;
-        let mut found = false;
-        for i in 0..archive.len() {
-            let mut entry = archive.by_index(i)?;
-            let name = entry
-                .enclosed_name()
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
-                .unwrap_or_default();
-            if name == "ffmpeg.exe" {
-                let mut buf = Vec::new();
-                entry.read_to_end(&mut buf)?;
-                fs::write(dest.join("ffmpeg.exe"), buf)?;
-                found = true;
-                break;
+            .error_for_status()?;
+        {
+            use std::io::Write;
+            let mut zf = File::create(&zip_path)?;
+            while let Some(chunk) = resp.chunk().await? {
+                zf.write_all(&chunk)?;
             }
         }
-        let _ = fs::remove_file(&zip_path);
+        on_progress("Extracting ffmpeg.exe...");
+
+        let tmp_exe = dest.join("ffmpeg.exe.tmp");
+        let zip_clone = zip_path.clone();
+        let tmp_clone = tmp_exe.clone();
+        let found = tokio::task::spawn_blocking(move || -> Result<bool, SidecarError> {
+            let file = File::open(&zip_clone)?;
+            let mut archive = zip::ZipArchive::new(file)?;
+            for i in 0..archive.len() {
+                let mut entry = archive.by_index(i)?;
+                let name = entry
+                    .enclosed_name()
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+                    .unwrap_or_default();
+                if name == "ffmpeg.exe" {
+                    let mut out = File::create(&tmp_clone)?;
+                    std::io::copy(&mut entry, &mut out)?;
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+        .await
+        .map_err(|e| SidecarError::NotFound(format!("Extraction task failed: {e}")))??;
+
         if !found {
+            let _ = fs::remove_file(&tmp_exe);
             return Err(SidecarError::NotFound("ffmpeg.exe not found inside zip.".into()));
+        }
+        let final_exe = dest.join("ffmpeg.exe");
+        if let Err(e) = fs::rename(&tmp_exe, &final_exe) {
+            let _ = fs::remove_file(&tmp_exe);
+            return Err(SidecarError::Io(e));
         }
         installed.push("ffmpeg.exe");
     }

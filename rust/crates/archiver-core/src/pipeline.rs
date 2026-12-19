@@ -143,7 +143,11 @@ pub async fn run_archival_pipeline(
         clean_dir_contents(&temp_dir, &tx);
 
         if let Err(e) = clone_ledger_to_temp(&cfg.active_ledger_path, &temp_archive) {
-            let _ = tx.send(AppEvent::Log(format!("Warning: Could not prepare temp ledger: {e}")));
+            let _ = tx.send(AppEvent::Log(format!(
+                "Error: Could not prepare temp ledger: {e}. Stopping to avoid running on a stale archive list."
+            )));
+            let _ = tx.send(AppEvent::AlertFlash);
+            break;
         }
 
         let js_ref = cfg.js_runtime.as_ref().map(|(n, p)| (*n, p.as_path()));
@@ -217,14 +221,24 @@ pub async fn run_archival_pipeline(
 
         tokio::select! {
             _ = cancel.cancelled() => {
+                #[cfg(windows)]
+                if let Some(pid) = child.id() {
+                    use std::os::windows::process::CommandExt;
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/F", "/T", "/PID", &pid.to_string()])
+                        .creation_flags(crate::sidecar::CREATE_NO_WINDOW)
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
                 let _ = child.kill().await;
                 let _ = tx.send(AppEvent::Log("yt-dlp terminated by user.".into()));
                 break;
             }
             _ = child.wait() => {}
         }
-        let _ = out_task.await;
-        let _ = err_task.await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), out_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), err_task).await;
 
         if cancel.is_cancelled() {
             break;
@@ -291,22 +305,19 @@ pub async fn run_archival_pipeline(
                 cfg.active_ledger_name
             )));
             if let Err(e) = append_ledger_entry(&cfg.active_ledger_path, &title, &video_id, "Account-consolidated") {
-                let _ = tx.send(AppEvent::Log(format!("Warning: Could not update ledger: {e}")));
+                let _ = tx.send(AppEvent::Log(format!(
+                    "Error: Could not update ledger ({e}). Stopping to prevent re-downloading this duplicate."
+                )));
+                let _ = tx.send(AppEvent::AlertFlash);
+                break;
             }
-            record_upload(
-                &paths,
-                &cache_arc,
-                &remote_ts_arc,
-                &video_id,
-                &title,
-                &cfg.tags_str,
-                cfg.lang_code.as_deref(),
-                &cfg.active_ledger_name,
-                &uploader,
-                false,
-                &tx,
-            );
+            // Do NOT call record_upload here: zero bytes were uploaded, so we must not trigger
+            // a full upload cooldown or overwrite existing cache/history metadata.
             clean_dir_contents(&temp_dir, &tx);
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
             continue;
         }
 
@@ -348,8 +359,10 @@ pub async fn run_archival_pipeline(
             }
 
             // Rate-limit wait loop
+            let mut aborted_wait = false;
             loop {
                 if cancel.is_cancelled() || !wait_if_paused(&mut paused_rx, &cancel, &tx).await {
+                    aborted_wait = true;
                     break;
                 }
                 let now = Utc::now().timestamp() as f64;
@@ -369,11 +382,14 @@ pub async fn run_archival_pipeline(
                     )));
                 }
                 tokio::select! {
-                    _ = cancel.cancelled() => break,
+                    _ = cancel.cancelled() => {
+                        aborted_wait = true;
+                        break;
+                    }
                     _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                 }
             }
-            if cancel.is_cancelled() {
+            if aborted_wait || cancel.is_cancelled() {
                 break;
             }
 
@@ -431,12 +447,19 @@ pub async fn run_archival_pipeline(
                         );
                         break;
                     } else {
+                        let code = out.status.as_u16();
                         let snippet: String = out.body.chars().take(160).collect();
                         let _ = tx.send(AppEvent::Log(format!(
-                            "\n[ERROR] IA upload failed with HTTP {}: {snippet}",
-                            out.status.as_u16()
+                            "\n[ERROR] IA upload failed with HTTP {code}: {snippet}"
                         )));
                         let _ = tx.send(AppEvent::AlertFlash);
+                        let is_permanent_4xx = matches!(code, 400 | 401 | 403 | 404);
+                        if is_permanent_4xx {
+                            let _ = tx.send(AppEvent::Log(
+                                "Permanent client/auth error detected (no retry). Stopping pipeline.".into(),
+                            ));
+                            break;
+                        }
                         if attempt < max_attempts - 1 {
                             let backoff_secs = calc_upload_backoff_secs(cfg.delay_minutes, attempt);
                             let now = Utc::now().timestamp() as f64;
@@ -507,7 +530,8 @@ pub async fn fetch_latest_remote_upload_ts(
     if username.is_empty() {
         return None;
     }
-    let query = format!("uploader:{username}");
+    let escaped_user = username.replace('\\', "\\\\").replace('"', "\\\"");
+    let query = format!("uploader:\"{escaped_user}\"");
     let (_, items) = ia
         .search_items_scrape(
             &query,
@@ -520,11 +544,10 @@ pub async fn fetch_latest_remote_upload_ts(
         .await
         .ok()?;
     let item = items.first()?;
-    let raw = item
-        .get("addeddate")
-        .or_else(|| item.get("publicdate"))
-        .and_then(Value::as_str)?;
-    let ts = crate::history::parse_ia_date(raw);
+    let raw = crate::cache::value_to_single_string(
+        item.get("addeddate").or_else(|| item.get("publicdate")),
+    );
+    let ts = crate::history::parse_ia_date(&raw);
     if ts > 0.0 { Some(ts) } else { None }
 }
 
@@ -801,6 +824,7 @@ pub async fn run_metadata_jobs(
                             }
                             item.last_updated = now_str;
                         }
+                        let _ = save_metadata_cache(&paths.metadata_cache_path(), &cache);
                     }
                     let _ = tx.send(AppEvent::MetaRowUpdated {
                         identifier: ident.clone(),
@@ -1034,12 +1058,26 @@ pub async fn run_auto_derive_daemon(
     ia: IaClient,
     creds: IaCredentials,
     cache_arc: Arc<Mutex<MetadataCache>>,
+    meta_job_guard: MetaJobGuard,
     interval_mins_arc: Arc<Mutex<u64>>,
     cancel: CancellationToken,
     tx: mpsc::UnboundedSender<AppEvent>,
 ) {
     let audit_path = paths.metadata_edits_log_path();
+    let mut error_counts: BTreeMap<String, u32> = BTreeMap::new();
+    const MAX_AUTO_RETRIES: u32 = 3;
+
     while !cancel.is_cancelled() {
+        if meta_job_guard.is_running() {
+            let _ = tx.send(AppEvent::AutoDeriveStatus(
+                "Paused while bulk job runs...".into(),
+            ));
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+            }
+            continue;
+        }
         let _ = tx.send(AppEvent::AutoDeriveStatus("Sweeping...".into()));
 
         // Phase 1: Verify queued/error items
@@ -1047,16 +1085,20 @@ pub async fn run_auto_derive_daemon(
             let cache = cache_arc.lock().unwrap();
             cache
                 .iter()
-                .filter(|(_, d)| matches!(d.effective_derivation_state(), Some("queued") | Some("error")))
+                .filter(|(id, d)| {
+                    matches!(d.effective_derivation_state(), Some("queued") | Some("error"))
+                        && error_counts.get(*id).copied().unwrap_or(0) < MAX_AUTO_RETRIES
+                })
                 .map(|(id, _)| id.clone())
                 .collect()
         };
         for ident in queued_items {
-            if cancel.is_cancelled() {
+            if cancel.is_cancelled() || meta_job_guard.is_running() {
                 break;
             }
             match ia.item_has_derivative(&ident).await {
                 Ok(true) => {
+                    error_counts.remove(&ident);
                     {
                         let mut cache = cache_arc.lock().unwrap();
                         if let Some(c) = cache.get_mut(&ident) {
@@ -1071,6 +1113,7 @@ pub async fn run_auto_derive_daemon(
                 }
                 Ok(false) => {}
                 Err(e) => {
+                    *error_counts.entry(ident.clone()).or_insert(0) += 1;
                     append_metadata_audit_log(
                         &audit_path,
                         &format!("ERROR (DAEMON_VERIFY) | {ident} | Exception: {e}"),
@@ -1083,26 +1126,27 @@ pub async fn run_auto_derive_daemon(
             }
         }
 
-        // Phase 2: Queue needs_derivation/error items
+        // Phase 2: Queue needs_derivation/error items (capped at MAX_AUTO_RETRIES failures per session)
         let needs_items: Vec<String> = {
             let cache = cache_arc.lock().unwrap();
             cache
                 .iter()
-                .filter(|(_, d)| {
+                .filter(|(id, d)| {
                     matches!(
                         d.effective_derivation_state(),
                         Some("needs_derivation") | Some("error")
-                    )
+                    ) && error_counts.get(*id).copied().unwrap_or(0) < MAX_AUTO_RETRIES
                 })
                 .map(|(id, _)| id.clone())
                 .collect()
         };
         for ident in needs_items {
-            if cancel.is_cancelled() {
+            if cancel.is_cancelled() || meta_job_guard.is_running() {
                 break;
             }
             match ia.submit_derive_task(&creds, &ident).await {
                 Ok(resp) if ia_response_succeeded(resp.status.is_success(), &resp.body) => {
+                    error_counts.remove(&ident);
                     {
                         let mut cache = cache_arc.lock().unwrap();
                         if let Some(c) = cache.get_mut(&ident) {
@@ -1120,6 +1164,17 @@ pub async fn run_auto_derive_daemon(
                     );
                 }
                 Ok(resp) => {
+                    let tries = {
+                        let e = error_counts.entry(ident.clone()).or_insert(0);
+                        *e += 1;
+                        *e
+                    };
+                    if resp.status.as_u16() == 429 || resp.status.is_server_error() {
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(calc_meta_backoff_secs(tries))) => {}
+                        }
+                    }
                     {
                         let mut cache = cache_arc.lock().unwrap();
                         if let Some(c) = cache.get_mut(&ident) {

@@ -27,14 +27,26 @@ fn prefers_variant(candidate: &str, existing: &str) -> bool {
     has_rich(candidate) && !has_rich(existing)
 }
 
-/// Parses Archive.org date strings (`YYYY-MM-DDTHH:MM:SSZ`, `YYYY-MM-DD HH:MM:SS`, `YYYY-MM-DD`) into UTC epoch seconds.
+fn sanitize_history_field(s: &str) -> String {
+    s.chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect::<String>()
+        .replace(" | ", " - ")
+        .trim()
+        .to_string()
+}
+
+/// Parses Archive.org date strings (`YYYY-MM-DDTHH:MM:SSZ`, RFC 3339 with offset, `YYYY-MM-DD HH:MM:SS`, `YYYY-MM-DD`) into UTC epoch seconds.
 pub fn parse_ia_date(date_str: &str) -> f64 {
     let s = date_str.trim();
     if s.is_empty() {
         return 0.0;
     }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return dt.timestamp() as f64;
+    }
     let slice: String = s.chars().take(19).collect();
-    for fmt in ["%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"] {
+    for fmt in ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"] {
         if let Ok(dt) = NaiveDateTime::parse_from_str(&slice, fmt) {
             return Utc.from_utc_datetime(&dt).timestamp() as f64;
         }
@@ -149,14 +161,17 @@ pub fn append_history_entry(path: &Path, entry: &HistoryEntry) -> std::io::Resul
     }
     let mut f = OpenOptions::new().create(true).append(true).open(path)?;
     let ledger_label = if entry.ledger.trim().is_empty() {
-        "Main Archive"
+        String::new()
     } else {
-        entry.ledger.trim()
+        sanitize_history_field(&entry.ledger)
     };
+    let clean_vid = sanitize_history_field(&entry.vid);
+    let clean_title = sanitize_history_field(&entry.title);
+    let clean_date = sanitize_history_field(&entry.date_str);
+    let ts = if entry.ts.is_finite() { entry.ts } else { 0.0 };
     writeln!(
         f,
-        "[{}] | {} | {} | {} | {}",
-        entry.date_str, entry.ts, entry.vid, entry.title, ledger_label
+        "[{clean_date}] | {ts} | {clean_vid} | {clean_title} | {ledger_label}"
     )
 }
 
@@ -207,24 +222,24 @@ pub fn merge_remote_history(
             continue;
         }
 
-        let title = item
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("Unknown Title")
-            .to_string();
-        let date_raw = item
-            .get("addeddate")
-            .or_else(|| item.get("publicdate"))
-            .or_else(|| item.get("date"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let parsed_ts = parse_ia_date(date_raw);
-        let ts = if parsed_ts > 0.0 {
-            parsed_ts
+        let raw_title = crate::cache::value_to_single_string(item.get("title"));
+        let title = if raw_title.is_empty() {
+            "Unknown Title".to_string()
         } else {
-            Utc::now().timestamp() as f64
+            sanitize_history_field(&raw_title)
         };
-        let date_str = format_epoch_local(ts);
+        let date_raw = crate::cache::value_to_single_string(
+            item.get("addeddate")
+                .or_else(|| item.get("publicdate"))
+                .or_else(|| item.get("date")),
+        );
+        let parsed_ts = parse_ia_date(&date_raw);
+        let ts = if parsed_ts > 0.0 { parsed_ts } else { 0.0 };
+        let date_str = if ts > 0.0 {
+            format_epoch_local(ts)
+        } else {
+            String::new()
+        };
 
         existing.insert(
             key,
@@ -249,14 +264,13 @@ pub fn merge_remote_history(
     }
     let mut buf = String::new();
     for e in &sorted {
-        let ledger_str = if e.ledger.trim().is_empty() {
-            "Main Archive"
-        } else {
-            e.ledger.trim()
-        };
+        let ledger_str = sanitize_history_field(&e.ledger);
+        let clean_vid = sanitize_history_field(&e.vid);
+        let clean_title = sanitize_history_field(&e.title);
+        let clean_date = sanitize_history_field(&e.date_str);
+        let ts = if e.ts.is_finite() { e.ts } else { 0.0 };
         buf.push_str(&format!(
-            "[{}] | {} | {} | {} | {}\n",
-            e.date_str, e.ts, e.vid, e.title, ledger_str
+            "[{clean_date}] | {ts} | {clean_vid} | {clean_title} | {ledger_str}\n"
         ));
     }
     crate::config::atomic_write(path, buf.as_bytes())?;
@@ -274,14 +288,13 @@ pub fn save_history_map(path: &Path, map: &HashMap<String, HistoryEntry>) -> std
     }
     let mut buf = String::new();
     for e in &sorted {
-        let ledger_str = if e.ledger.trim().is_empty() {
-            "Main Archive"
-        } else {
-            e.ledger.trim()
-        };
+        let ledger_str = sanitize_history_field(&e.ledger);
+        let clean_vid = sanitize_history_field(&e.vid);
+        let clean_title = sanitize_history_field(&e.title);
+        let clean_date = sanitize_history_field(&e.date_str);
+        let ts = if e.ts.is_finite() { e.ts } else { 0.0 };
         buf.push_str(&format!(
-            "[{}] | {} | {} | {} | {}\n",
-            e.date_str, e.ts, e.vid, e.title, ledger_str
+            "[{clean_date}] | {ts} | {clean_vid} | {clean_title} | {ledger_str}\n"
         ));
     }
     crate::config::atomic_write(path, buf.as_bytes())?;

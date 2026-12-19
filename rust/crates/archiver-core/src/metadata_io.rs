@@ -20,6 +20,8 @@ pub enum MetadataIoError {
     Json(#[from] serde_json::Error),
     #[error("Unsupported file format. Please use CSV or JSON.")]
     UnsupportedFormat,
+    #[error("File is not valid UTF-8. In Excel, please re-save as 'CSV UTF-8 (Comma delimited)' before importing.")]
+    InvalidUtf8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +61,9 @@ struct ExportRow {
 
 /// Exports table rows in UTF-8 with BOM (matching Python `encoding="utf-8-sig"`) for Excel compatibility.
 pub fn export_metadata(path: &Path, items: &[MetaTableItem], format: ExportFormat) -> Result<(), MetadataIoError> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
     let rows: Vec<ExportRow> = items
@@ -156,8 +160,8 @@ pub struct ImportPlan {
 /// Fixes Python bug where `null` JSON fields crashed `.strip()`.
 pub fn parse_import_plan(path: &Path, cache: &MetadataCache) -> Result<ImportPlan, MetadataIoError> {
     let raw_bytes = fs::read(path)?;
-    let text = String::from_utf8_lossy(&raw_bytes);
-    let clean = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let text = std::str::from_utf8(&raw_bytes).map_err(|_| MetadataIoError::InvalidUtf8)?;
+    let clean = text.strip_prefix('\u{feff}').unwrap_or(text);
 
     let ext = path
         .extension()
@@ -203,12 +207,18 @@ pub fn parse_import_plan(path: &Path, cache: &MetadataCache) -> Result<ImportPla
     };
 
     let mut jobs = Vec::new();
+    let mut matched_ids = HashSet::new();
     let mut scanned = 0usize;
     let mut skipped_missing_local = 0usize;
     let mut no_change = 0usize;
 
     for row in rows {
-        let ident = value_to_single_string(row.get("identifier").or_else(|| row.get("id")));
+        let primary_ident = value_to_single_string(row.get("identifier"));
+        let ident = if primary_ident.is_empty() {
+            value_to_single_string(row.get("id"))
+        } else {
+            primary_ident
+        };
         if ident.is_empty() {
             continue;
         }
@@ -217,6 +227,7 @@ pub fn parse_import_plan(path: &Path, cache: &MetadataCache) -> Result<ImportPla
             skipped_missing_local += 1;
             continue;
         };
+        matched_ids.insert(ident.clone());
 
         let new_tags = match row.get("tags") {
             Some(Value::Array(arr)) => arr
@@ -261,8 +272,7 @@ pub fn parse_import_plan(path: &Path, cache: &MetadataCache) -> Result<ImportPla
         }
     }
 
-    let matched = scanned.saturating_sub(skipped_missing_local);
-    let missing_from_file = cache.len().saturating_sub(matched);
+    let missing_from_file = cache.len().saturating_sub(matched_ids.len());
 
     Ok(ImportPlan {
         jobs,

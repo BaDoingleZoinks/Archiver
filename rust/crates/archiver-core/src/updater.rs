@@ -266,6 +266,11 @@ impl UpdaterClient {
                     ""
                 };
                 seen_keys.insert(format!("Release: {tag}"));
+                if branch_rolling_asset.as_ref().is_some_and(|ba| {
+                    ba.asset_url.is_some() && ba.asset_url == asset_url
+                }) {
+                    continue;
+                }
                 release_targets.push(UpdateTarget {
                     display_key: key,
                     kind: if rel.get("prerelease").and_then(Value::as_bool).unwrap_or(false) {
@@ -656,6 +661,23 @@ fn timestamped_backup_path(builds_dir: &Path) -> PathBuf {
     builds_dir.join(format!("TheArchiver_v{}_{ts}.exe.bak", crate::APP_VERSION))
 }
 
+fn backup_running_exe(current_exe: &Path, bak: &Path) -> Result<Option<PathBuf>, UpdaterError> {
+    if !current_exe.exists() {
+        return Ok(None);
+    }
+    if fs::rename(current_exe, bak).is_ok() {
+        return Ok(None);
+    }
+    // Cross-drive fallback: copy backup to `builds_dir`, then park the running exe beside itself.
+    fs::copy(current_exe, bak)?;
+    let parked = current_exe.with_extension("exe.old.tmp");
+    if parked.exists() {
+        let _ = fs::remove_file(&parked);
+    }
+    fs::rename(current_exe, &parked)?;
+    Ok(Some(parked))
+}
+
 /// Windows-safe self-update swap preserving timestamped backups inside `local_builds/`.
 pub fn apply_binary_swap_with_history(
     staged_exe: &Path,
@@ -664,17 +686,20 @@ pub fn apply_binary_swap_with_history(
 ) -> Result<PathBuf, UpdaterError> {
     fs::create_dir_all(builds_dir)?;
     let bak = timestamped_backup_path(builds_dir);
-    if current_exe.exists() {
-        fs::rename(current_exe, &bak)?;
-    }
+    let parked = backup_running_exe(current_exe, &bak)?;
     if let Err(e) = fs::rename(staged_exe, current_exe) {
         if fs::copy(staged_exe, current_exe).is_err() {
-            if bak.exists() && !current_exe.exists() {
+            if let Some(ref p) = parked {
+                let _ = fs::rename(p, current_exe);
+            } else if bak.exists() && !current_exe.exists() {
                 let _ = fs::rename(&bak, current_exe);
             }
             return Err(UpdaterError::Io(e));
         }
         let _ = fs::remove_file(staged_exe);
+    }
+    if let Some(p) = parked {
+        let _ = fs::remove_file(p);
     }
     Ok(bak)
 }
@@ -692,15 +717,24 @@ pub fn restore_local_build(
     let archive_curr = timestamped_backup_path(builds_dir);
     let temp_new = current_exe.with_extension("exe.restore.tmp");
     fs::copy(selected_bak, &temp_new)?;
-    if current_exe.exists() {
-        fs::rename(current_exe, &archive_curr)?;
-    }
+    let parked = match backup_running_exe(current_exe, &archive_curr) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = fs::remove_file(&temp_new);
+            return Err(e);
+        }
+    };
     if let Err(e) = fs::rename(&temp_new, current_exe) {
         let _ = fs::remove_file(&temp_new);
-        if archive_curr.exists() && !current_exe.exists() {
+        if let Some(ref p) = parked {
+            let _ = fs::rename(p, current_exe);
+        } else if archive_curr.exists() && !current_exe.exists() {
             let _ = fs::rename(&archive_curr, current_exe);
         }
         return Err(UpdaterError::Io(e));
+    }
+    if let Some(p) = parked {
+        let _ = fs::remove_file(p);
     }
     Ok(archive_curr)
 }

@@ -104,6 +104,7 @@ impl IaClient {
         let http = Client::builder()
             .user_agent(format!("TheArchiver/{}", crate::APP_VERSION))
             .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(120))
             .build()?;
         Ok(Self {
             http,
@@ -183,6 +184,7 @@ impl IaClient {
     ) -> Result<(usize, Vec<Value>), IaError> {
         let url = format!("{}/services/search/v1/scrape", self.archive_base);
         let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::HashSet::new();
         let mut total = 0usize;
         let mut items = Vec::new();
 
@@ -198,15 +200,46 @@ impl IaClient {
                 params.push(("cursor", c.clone()));
             }
             if let Some(limit) = max_items {
-                params.push(("count", limit.max(100).to_string()));
+                params.push(("count", limit.clamp(100, 10_000).to_string()));
             }
 
-            let mut req = self.http.post(&url).query(&params).timeout(Duration::from_secs(45));
-            if let Some(auth) = creds.and_then(|c| c.auth_header()) {
-                req = req.header("Authorization", auth);
+            let mut last_err = None;
+            let mut parsed: Option<Value> = None;
+            for attempt in 0..3u32 {
+                let mut req = self.http.post(&url).query(&params).timeout(Duration::from_secs(45));
+                if let Some(auth) = creds.and_then(|c| c.auth_header()) {
+                    req = req.header("Authorization", auth);
+                }
+                match req.send().await {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        if status.is_success() {
+                            parsed = Some(resp.json::<Value>().await?);
+                            break;
+                        }
+                        if (status.as_u16() == 429 || status.is_server_error()) && attempt < 2 {
+                            tokio::time::sleep(Duration::from_secs(2_u64.pow(attempt + 1))).await;
+                            continue;
+                        }
+                        let body = resp.text().await.unwrap_or_default();
+                        let snippet: String = body.chars().take(160).collect();
+                        return Err(IaError::Api(format!(
+                            "Scrape API failed (HTTP {}): {snippet}",
+                            status.as_u16()
+                        )));
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        if attempt < 2 {
+                            tokio::time::sleep(Duration::from_secs(2_u64.pow(attempt + 1))).await;
+                        }
+                    }
+                }
             }
-            let resp = req.send().await?;
-            let j: Value = resp.json().await?;
+            let j = match parsed {
+                Some(v) => v,
+                None => return Err(IaError::Http(last_err.unwrap())),
+            };
             if let Some(err) = j.get("error").and_then(Value::as_str) {
                 return Err(IaError::Api(err.to_string()));
             }
@@ -216,20 +249,28 @@ impl IaClient {
                     .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
                     .unwrap_or(0) as usize;
             }
+            let mut page_count = 0usize;
             if let Some(arr) = j.get("items").and_then(Value::as_array) {
+                page_count = arr.len();
                 for item in arr {
                     items.push(item.clone());
                     if let Some(limit) = max_items
-                        && items.len() >= limit {
-                            on_progress(items.len(), total.max(items.len()));
-                            return Ok((total, items));
-                        }
+                        && items.len() >= limit
+                    {
+                        on_progress(items.len(), total.max(items.len()));
+                        return Ok((total, items));
+                    }
                 }
             }
             on_progress(items.len(), total.max(items.len()));
 
+            if page_count == 0 {
+                break;
+            }
             match j.get("cursor").and_then(Value::as_str) {
-                Some(c) if !c.is_empty() => cursor = Some(c.to_string()),
+                Some(c) if !c.is_empty() && seen_cursors.insert(c.to_string()) => {
+                    cursor = Some(c.to_string());
+                }
                 _ => break,
             }
         }

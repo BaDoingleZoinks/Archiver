@@ -133,18 +133,36 @@ impl ArchiverApp {
                 }
 
                 if let Some(idx) = queue_idx {
-                    let url = self.wayback_pills[idx].url.clone();
-                    self.wayback_pills[idx].button_enabled = false;
-                    self.wayback_pills[idx].button_text = "Queued...".into();
-                    self.wayback_status = format!("Queued {url}");
-                    let _ = self.spn_job_tx.send(SpnJobRequest {
-                        url,
-                        capture_screenshot: self.settings.spn_screenshot,
-                        capture_outlinks: self.settings.spn_outlinks,
-                        personal_archive: self.settings.spn_personal,
-                        cooldown_secs: self.settings.spn_delay,
-                        creds: self.creds.clone(),
-                    });
+                    if self.settings.spn_personal && !self.creds.has_s3_keys() {
+                        self.dialogs.push_back(DialogKind::Info {
+                            title: "IA Account Required".into(),
+                            message: "Personal Archive is enabled, but Internet Archive S3 keys are not configured. Set them up in 'IA Account Setup' or uncheck Personal Archive.".into(),
+                        });
+                    } else {
+                        let url = self.wayback_pills[idx].url.clone();
+                        if self.spn_queued_urls.insert(url.clone()) {
+                            self.wayback_pills[idx].button_enabled = false;
+                            self.wayback_pills[idx].button_text = "Queued...".into();
+                            self.wayback_status = format!("Queued {url}");
+                            if self
+                                .spn_job_tx
+                                .send(SpnJobRequest {
+                                    url: url.clone(),
+                                    capture_screenshot: self.settings.spn_screenshot,
+                                    capture_outlinks: self.settings.spn_outlinks,
+                                    personal_archive: self.settings.spn_personal,
+                                    cooldown_secs: self.settings.spn_delay,
+                                    creds: self.creds.clone(),
+                                })
+                                .is_err()
+                            {
+                                self.spn_queued_urls.remove(&url);
+                                self.wayback_pills[idx].button_enabled = true;
+                                self.wayback_pills[idx].button_text = "Retry".into();
+                                self.wayback_status = "Archive worker is unavailable.".into();
+                            }
+                        }
+                    }
                 }
             });
     }
@@ -158,30 +176,42 @@ impl ArchiverApp {
             });
             return;
         }
+        // Cancel any previous in-flight Wikipedia availability check so old tasks never corrupt new pills.
+        self.wayback_fetch_cancel.cancel();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        self.wayback_fetch_cancel = cancel.clone();
+
         self.wayback_fetching = true;
         self.wayback_status = "Fetching Wikipedia page...".into();
         self.wayback_pills.clear();
 
         let tx = self.tx.clone();
-        let cancel = self.spn_cancel.clone();
+        let app_cancel = self.spn_cancel.clone();
         self.rt.spawn(async move {
             let Ok(client) = WaybackClient::new() else {
-                let _ = tx.send(AppEvent::WaybackLinksLoaded {
-                    links: Vec::new(),
-                    status: "Error creating HTTP client.".into(),
-                    error: Some("HTTP client init failed".into()),
-                });
+                if !cancel.is_cancelled() {
+                    let _ = tx.send(AppEvent::WaybackLinksLoaded {
+                        links: Vec::new(),
+                        status: "Error creating HTTP client.".into(),
+                        error: Some("HTTP client init failed".into()),
+                    });
+                }
                 return;
             };
             match client.fetch_wikipedia_links(&url).await {
                 Ok(links) if links.is_empty() => {
-                    let _ = tx.send(AppEvent::WaybackLinksLoaded {
-                        links: Vec::new(),
-                        status: "No external references found.".into(),
-                        error: None,
-                    });
+                    if !cancel.is_cancelled() {
+                        let _ = tx.send(AppEvent::WaybackLinksLoaded {
+                            links: Vec::new(),
+                            status: "No external references found.".into(),
+                            error: None,
+                        });
+                    }
                 }
                 Ok(links) => {
+                    if cancel.is_cancelled() || app_cancel.is_cancelled() {
+                        return;
+                    }
                     let count = links.len();
                     let _ = tx.send(AppEvent::WaybackLinksLoaded {
                         links: links.clone(),
@@ -192,47 +222,60 @@ impl ArchiverApp {
                     let sem = Arc::new(Semaphore::new(5));
                     let mut handles = Vec::with_capacity(links.len());
                     for link in links {
-                        if cancel.is_cancelled() {
+                        if cancel.is_cancelled() || app_cancel.is_cancelled() {
                             break;
                         }
                         let permit_sem = sem.clone();
                         let c = client.clone();
                         let tx_i = tx.clone();
                         let cancel_i = cancel.clone();
+                        let app_cancel_i = app_cancel.clone();
                         handles.push(tokio::spawn(async move {
                             let Ok(_permit) = permit_sem.acquire_owned().await else {
                                 return;
                             };
-                            if cancel_i.is_cancelled() {
+                            if cancel_i.is_cancelled() || app_cancel_i.is_cancelled() {
                                 return;
                             }
-                            if !c.check_link_live(&link).await {
+                            if !c.check_link_live(&link).await
+                                && !cancel_i.is_cancelled()
+                                && !app_cancel_i.is_cancelled()
+                            {
                                 let _ = tx_i.send(AppEvent::Wayback(WaybackPillEvent::Dead(
                                     link.clone(),
                                 )));
                             }
+                            if cancel_i.is_cancelled() || app_cancel_i.is_cancelled() {
+                                return;
+                            }
                             let (text, color) =
                                 c.check_availability_with_cancel(&link, &cancel_i).await;
-                            let _ = tx_i.send(AppEvent::Wayback(WaybackPillEvent::Availability {
-                                url: link,
-                                text,
-                                color,
-                            }));
+                            if !cancel_i.is_cancelled() && !app_cancel_i.is_cancelled() {
+                                let _ = tx_i.send(AppEvent::Wayback(WaybackPillEvent::Availability {
+                                    url: link,
+                                    text,
+                                    color,
+                                }));
+                            }
                         }));
                     }
                     for h in handles {
                         let _ = h.await;
                     }
-                    let _ = tx.send(AppEvent::Wayback(WaybackPillEvent::Status(
-                        "Availability check complete.".into(),
-                    )));
+                    if !cancel.is_cancelled() && !app_cancel.is_cancelled() {
+                        let _ = tx.send(AppEvent::Wayback(WaybackPillEvent::Status(
+                            "Availability check complete.".into(),
+                        )));
+                    }
                 }
                 Err(e) => {
-                    let _ = tx.send(AppEvent::WaybackLinksLoaded {
-                        links: Vec::new(),
-                        status: format!("Error: {e}"),
-                        error: Some(e.to_string()),
-                    });
+                    if !cancel.is_cancelled() {
+                        let _ = tx.send(AppEvent::WaybackLinksLoaded {
+                            links: Vec::new(),
+                            status: format!("Error: {e}"),
+                            error: Some(e.to_string()),
+                        });
+                    }
                 }
             }
         });

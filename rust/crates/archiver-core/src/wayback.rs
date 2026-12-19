@@ -270,7 +270,8 @@ impl WaybackClient {
 
         // Poll up to 15 * 5s = 75s
         let mut archive_url = None;
-        for _ in 0..15 {
+        let mut err_detail: Option<String> = None;
+        for attempt in 0..15u32 {
             tokio::select! {
                 _ = cancel.cancelled() => return,
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}
@@ -283,19 +284,43 @@ impl WaybackClient {
             if let Some(ref auth) = auth_header {
                 st_req = st_req.header("Authorization", auth);
             }
-            if let Ok(sr) = st_req.send().await
-                && sr.status().as_u16() == 200
-                    && let Ok(s_data) = sr.json::<Value>().await {
-                        match s_data.get("status").and_then(Value::as_str) {
-                            Some("success") => {
-                                let ts = s_data.get("timestamp").and_then(Value::as_str).unwrap_or("");
-                                archive_url = Some(format!("https://web.archive.org/web/{ts}/{}", job.url));
-                                break;
-                            }
-                            Some("error") => break,
-                            _ => {}
-                        }
+            let sr = tokio::select! {
+                _ = cancel.cancelled() => return,
+                res = st_req.send() => res,
+            };
+            if let Ok(sr) = sr {
+                let code = sr.status().as_u16();
+                if code == 429 {
+                    err_detail = Some("Wayback rate-limited status check (HTTP 429)".into());
+                    let wait = 2_u64.saturating_pow((attempt % 3) + 1);
+                    tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
                     }
+                    continue;
+                }
+                if code == 200
+                    && let Ok(s_data) = sr.json::<Value>().await
+                {
+                    match s_data.get("status").and_then(Value::as_str) {
+                        Some("success") => {
+                            let ts = s_data.get("timestamp").and_then(Value::as_str).unwrap_or("");
+                            archive_url = Some(format!("https://web.archive.org/web/{ts}/{}", job.url));
+                            break;
+                        }
+                        Some("error") => {
+                            let msg = s_data
+                                .get("message")
+                                .or_else(|| s_data.get("status_ext"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("Archive failed");
+                            err_detail = Some(msg.to_string());
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
 
         if let Some(arch) = archive_url {
@@ -312,7 +337,9 @@ impl WaybackClient {
                 url: job.url.clone(),
                 button_text: "Retry".into(),
                 button_enabled: true,
-                avail_text: Some("Status check timed out or failed".into()),
+                avail_text: Some(
+                    err_detail.unwrap_or_else(|| "Status check timed out or failed".into()),
+                ),
                 avail_color: Some(StatusColor::Red),
                 archive_url: None,
             }));
@@ -320,7 +347,7 @@ impl WaybackClient {
     }
 }
 
-/// Extracts unique external HTTP(S) links from a Wikipedia article HTML, excluding archive.org.
+/// Extracts unique external HTTP(S) links from a Wikipedia article HTML, excluding archive.org hosts.
 pub fn extract_wikipedia_links(html: &str) -> Vec<String> {
     let doc = Html::parse_document(html);
     let ref_sel = Selector::parse("ol.references a.external").unwrap();
@@ -328,9 +355,14 @@ pub fn extract_wikipedia_links(html: &str) -> Vec<String> {
     let mut links = BTreeSet::new();
     for el in doc.select(&ref_sel).chain(doc.select(&body_sel)) {
         if let Some(href) = el.value().attr("href")
-            && href.starts_with("http") && !href.contains("archive.org") {
+            && (href.starts_with("http://") || href.starts_with("https://"))
+            && let Ok(parsed) = reqwest::Url::parse(href)
+        {
+            let host = parsed.host_str().unwrap_or("").to_lowercase();
+            if host != "archive.org" && !host.ends_with(".archive.org") {
                 links.insert(href.to_string());
             }
+        }
     }
     links.into_iter().collect()
 }

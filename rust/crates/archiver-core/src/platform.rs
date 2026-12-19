@@ -2,22 +2,38 @@
 
 #[cfg(windows)]
 pub struct SleepGuard {
-    active: bool,
+    stop_tx: Option<std::sync::mpsc::Sender<()>>,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(windows)]
 impl SleepGuard {
+    /// Runs `SetThreadExecutionState` on a dedicated OS thread so async task migration across
+    /// Tokio worker threads can never leak `ES_SYSTEM_REQUIRED` onto the wrong thread.
     pub fn acquire(prevent_sleep: bool) -> Self {
-        if prevent_sleep {
-            unsafe {
-                use windows_sys::Win32::System::Power::{
-                    SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
-                };
-                SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
-            }
-            Self { active: true }
-        } else {
-            Self { active: false }
+        if !prevent_sleep {
+            return Self {
+                stop_tx: None,
+                handle: None,
+            };
+        }
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::Builder::new()
+            .name("archiver-sleep-guard".into())
+            .spawn(move || {
+                unsafe {
+                    use windows_sys::Win32::System::Power::{
+                        SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
+                    };
+                    SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+                    let _ = stop_rx.recv();
+                    SetThreadExecutionState(ES_CONTINUOUS);
+                }
+            })
+            .ok();
+        Self {
+            stop_tx: Some(stop_tx),
+            handle,
         }
     }
 }
@@ -25,11 +41,11 @@ impl SleepGuard {
 #[cfg(windows)]
 impl Drop for SleepGuard {
     fn drop(&mut self) {
-        if self.active {
-            unsafe {
-                use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS};
-                SetThreadExecutionState(ES_CONTINUOUS);
-            }
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
         }
     }
 }

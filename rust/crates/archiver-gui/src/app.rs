@@ -170,7 +170,10 @@ pub struct ArchiverApp {
     // Tab 1 state
     pub url_preset_fetching: bool,
     pub pipeline_running: bool,
+    pub pipeline_stopping: bool,
     pub pipeline_paused: bool,
+    pub ia_status_checking: bool,
+    pub remote_check_in_flight: bool,
     pub pipeline_progress: String,
     pub pipeline_control: Option<PipelineControl>,
     pub log_text: String,
@@ -185,8 +188,10 @@ pub struct ArchiverApp {
     // Tab 2 state
     pub wiki_url: String,
     pub wayback_fetching: bool,
+    pub wayback_fetch_cancel: CancellationToken,
     pub wayback_status: String,
     pub wayback_pills: Vec<WaybackPill>,
+    pub spn_queued_urls: HashSet<String>,
     pub spn_cancel: CancellationToken,
     pub spn_job_tx: mpsc::UnboundedSender<archiver_core::wayback::SpnJobRequest>,
 
@@ -211,6 +216,7 @@ pub struct ArchiverApp {
     pub meta_prog_done: usize,
     pub meta_prog_total: usize,
     pub meta_job_guard: MetaJobGuard,
+    pub meta_job_label: &'static str,
     pub meta_cancel: Option<CancellationToken>,
     pub auto_derive_status: String,
     pub auto_derive_cancel: Option<CancellationToken>,
@@ -246,21 +252,34 @@ impl ArchiverApp {
         let spn_tx = tx.clone();
         let spn_cancel_bg = spn_cancel.clone();
         rt.spawn(async move {
-            let wb = archiver_core::wayback::WaybackClient::new().expect("Wayback HTTP client");
+            let Ok(wb) = archiver_core::wayback::WaybackClient::new() else {
+                let _ = spn_tx.send(AppEvent::Wayback(WaybackPillEvent::Status(
+                    "Error: Could not initialize Wayback client.".into(),
+                )));
+                return;
+            };
             while let Some(job) = spn_job_rx.recv().await {
                 if spn_cancel_bg.is_cancelled() {
                     break;
                 }
                 let delay = job.cooldown_secs;
                 wb.process_spn_job(&job, &spn_tx, &spn_cancel_bg).await;
-                let _ = spn_tx.send(AppEvent::Wayback(WaybackPillEvent::Status(format!(
-                    "Waiting {delay}s cooldown..."
-                ))));
-                tokio::select! {
-                    _ = spn_cancel_bg.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                if spn_cancel_bg.is_cancelled() {
+                    break;
                 }
-                let _ = spn_tx.send(AppEvent::Wayback(WaybackPillEvent::Status("Ready.".into())));
+                let has_more = !spn_job_rx.is_empty();
+                if delay > 0 && (has_more || job.personal_archive) {
+                    let _ = spn_tx.send(AppEvent::Wayback(WaybackPillEvent::Status(format!(
+                        "Waiting {delay}s cooldown..."
+                    ))));
+                    tokio::select! {
+                        _ = spn_cancel_bg.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                    }
+                }
+                if spn_job_rx.is_empty() {
+                    let _ = spn_tx.send(AppEvent::Wayback(WaybackPillEvent::Status("Ready.".into())));
+                }
             }
         });
 
@@ -295,7 +314,10 @@ impl ArchiverApp {
             flash_requested: false,
             url_preset_fetching: false,
             pipeline_running: false,
+            pipeline_stopping: false,
             pipeline_paused: false,
+            ia_status_checking: false,
+            remote_check_in_flight: false,
             pipeline_progress: "-/- for channel/playlist".into(),
             pipeline_control: None,
             log_text: String::new(),
@@ -310,8 +332,10 @@ impl ArchiverApp {
             last_local_log_ts,
             wiki_url: String::new(),
             wayback_fetching: false,
+            wayback_fetch_cancel: CancellationToken::new(),
             wayback_status: "Ready.".into(),
             wayback_pills: Vec::new(),
+            spn_queued_urls: HashSet::new(),
             spn_cancel,
             spn_job_tx,
             meta_search: String::new(),
@@ -334,6 +358,7 @@ impl ArchiverApp {
             meta_prog_done: 0,
             meta_prog_total: 0,
             meta_job_guard: MetaJobGuard::default(),
+            meta_job_label: "Bulk Update",
             meta_cancel: None,
             auto_derive_status: "Engine Stopped".into(),
             auto_derive_cancel: None,
@@ -481,6 +506,10 @@ impl ArchiverApp {
     }
 
     pub fn spawn_ia_status_check(&mut self) {
+        if self.ia_status_checking {
+            return;
+        }
+        self.ia_status_checking = true;
         self.last_ia_status_check = Instant::now();
         self.ia_status_text = "Checking IA...".into();
         let ia = self.ia.clone();
@@ -492,9 +521,13 @@ impl ArchiverApp {
     }
 
     pub fn spawn_remote_upload_sync(&mut self, force: bool) {
+        if self.remote_check_in_flight {
+            return;
+        }
         if !force && self.last_remote_check.elapsed() < Duration::from_secs(120) {
             return;
         }
+        self.remote_check_in_flight = true;
         self.last_remote_check = Instant::now();
         let ia = self.ia.clone();
         let creds = self.creds.clone();
@@ -502,16 +535,17 @@ impl ArchiverApp {
         let remote_arc = self.remote_ts_arc.clone();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            if let Some(ts) = fetch_latest_remote_upload_ts(&ia, &creds, &hint).await {
+            let ts_opt = fetch_latest_remote_upload_ts(&ia, &creds, &hint).await;
+            if let Some(ts) = ts_opt {
                 let mut r = remote_arc.lock().unwrap();
                 if ts > *r {
                     *r = ts;
-                    let _ = tx.send(AppEvent::UploadTimestampUpdated {
-                        epoch_secs: ts,
-                        is_remote: true,
-                    });
                 }
             }
+            let _ = tx.send(AppEvent::UploadTimestampUpdated {
+                epoch_secs: ts_opt.unwrap_or(0.0),
+                is_remote: true,
+            });
         });
     }
 
@@ -556,7 +590,8 @@ impl ArchiverApp {
                 return;
             }
 
-            let query = format!("uploader:{username}");
+            let escaped_user = username.replace('\\', "\\\\").replace('"', "\\\"");
+            let query = format!("uploader:\"{escaped_user}\"");
             match ia
                 .search_items_scrape(
                     &query,
@@ -616,6 +651,8 @@ impl ArchiverApp {
                                             save_history_map(&paths.history_log_path(), &fresh_map)
                                     {
                                         newest = new_newest;
+                                        let mut r = remote_arc.lock().unwrap();
+                                        *r = new_newest;
                                     }
                                 }
                             }
@@ -655,10 +692,10 @@ impl ArchiverApp {
     }
 
     pub fn spawn_account_sync(&mut self) {
-        if self.meta_syncing {
+        if self.meta_syncing || !self.meta_job_guard.try_acquire() {
             self.dialogs.push_back(DialogKind::Info {
-                title: "Sync in Progress".into(),
-                message: "Account sync is already running.".into(),
+                title: "Busy".into(),
+                message: "A sync, metadata edit, or derivation job is already running.".into(),
             });
             return;
         }
@@ -675,9 +712,11 @@ impl ArchiverApp {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "archive.txt".into());
         let cache_arc = self.cache_arc.clone();
+        let guard = self.meta_job_guard.clone();
         let tx = self.tx.clone();
 
         self.rt.spawn(async move {
+            let _lease = guard.lease();
             let username = if !hint.trim().is_empty() {
                 hint.trim().to_string()
             } else if creds.has_s3_keys() {
@@ -701,7 +740,8 @@ impl ArchiverApp {
                 return;
             }
 
-            let query = format!("uploader:{username}");
+            let escaped_user = username.replace('\\', "\\\\").replace('"', "\\\"");
+            let query = format!("uploader:\"{escaped_user}\"");
             let tx_prog = tx.clone();
             match ia
                 .search_items_scrape(
@@ -903,6 +943,13 @@ impl ArchiverApp {
         jobs: Vec<archiver_core::metadata_io::ImportJob>,
         audit_label: &'static str,
     ) {
+        if !self.creds.has_s3_keys() {
+            self.dialogs.push_back(DialogKind::Info {
+                title: "IA Account Required".into(),
+                message: "Please configure your Internet Archive S3 API keys in 'IA Account Setup' first.".into(),
+            });
+            return;
+        }
         if !self.meta_job_guard.try_acquire() {
             self.dialogs.push_back(DialogKind::Info {
                 title: "Busy".into(),
@@ -912,9 +959,14 @@ impl ArchiverApp {
         }
         let cancel = CancellationToken::new();
         self.meta_cancel = Some(cancel.clone());
+        self.meta_job_label = if audit_label == "IMPORT" {
+            "Batch Import"
+        } else {
+            "Bulk Update"
+        };
         self.meta_prog_done = 0;
         self.meta_prog_total = jobs.len();
-        self.meta_status = format!("Starting {audit_label} for {} item(s)...", jobs.len());
+        self.meta_status = format!("Starting {} for {} item(s)...", self.meta_job_label, jobs.len());
 
         let paths = self.paths.clone();
         let ia = self.ia.clone();
@@ -929,6 +981,13 @@ impl ArchiverApp {
     }
 
     pub fn spawn_bulk_derivation(&mut self, idents: Vec<String>) {
+        if !self.creds.has_s3_keys() {
+            self.dialogs.push_back(DialogKind::Info {
+                title: "IA Account Required".into(),
+                message: "Please configure your Internet Archive S3 API keys in 'IA Account Setup' before queuing derivations.".into(),
+            });
+            return;
+        }
         if !self.meta_job_guard.try_acquire() {
             self.dialogs.push_back(DialogKind::Info {
                 title: "Busy".into(),
@@ -938,6 +997,7 @@ impl ArchiverApp {
         }
         let cancel = CancellationToken::new();
         self.meta_cancel = Some(cancel.clone());
+        self.meta_job_label = "Bulk Derivation";
         self.meta_prog_done = 0;
         self.meta_prog_total = idents.len();
         self.meta_status = format!("Starting bulk derivation for {} item(s)...", idents.len());
@@ -954,6 +1014,16 @@ impl ArchiverApp {
     }
 
     pub fn toggle_auto_derive_engine(&mut self) {
+        if self.settings.auto_derive && !self.creds.has_s3_keys() {
+            self.settings.auto_derive = false;
+            let _ = self.settings.save(&self.paths);
+            self.auto_derive_status = "Engine Stopped (IA Keys Required)".into();
+            self.dialogs.push_back(DialogKind::Info {
+                title: "IA Account Required".into(),
+                message: "Please configure your Internet Archive S3 API keys before enabling the Auto-Derivation Engine.".into(),
+            });
+            return;
+        }
         let _ = self.settings.save(&self.paths);
         *self.auto_derive_interval_arc.lock().unwrap() = self.settings.auto_derive_interval.max(1);
         if self.settings.auto_derive {
@@ -967,10 +1037,12 @@ impl ArchiverApp {
             let ia = self.ia.clone();
             let creds = self.creds.clone();
             let cache = self.cache_arc.clone();
+            let guard = self.meta_job_guard.clone();
             let interval_arc = self.auto_derive_interval_arc.clone();
             let tx = self.tx.clone();
             self.rt.spawn(async move {
-                run_auto_derive_daemon(paths, ia, creds, cache, interval_arc, cancel, tx).await;
+                run_auto_derive_daemon(paths, ia, creds, cache, guard, interval_arc, cancel, tx)
+                    .await;
             });
         } else {
             if let Some(old) = self.auto_derive_cancel.take() {
@@ -1142,23 +1214,39 @@ impl ArchiverApp {
                         });
                     }
                 }
-                AppEvent::UploadTimestampUpdated { .. } => {}
+                AppEvent::UploadTimestampUpdated { .. } => {
+                    self.remote_check_in_flight = false;
+                }
                 AppEvent::WaybackLinksLoaded { links, status, error } => {
-                    self.wayback_fetching = false;
                     self.wayback_status = status;
                     if let Some(err) = error {
+                        self.wayback_fetching = false;
                         self.wayback_status = format!("Error: {err}");
                     } else {
+                        if links.is_empty() {
+                            self.wayback_fetching = false;
+                        }
                         self.wayback_pills = links
                             .into_iter()
-                            .map(|url| WaybackPill {
-                                url,
-                                is_dead: false,
-                                avail_text: "Checking Wayback Machine...".into(),
-                                avail_color: StatusColor::Gray,
-                                button_text: "Archive Now".into(),
-                                button_enabled: true,
-                                archive_url: None,
+                            .map(|url| {
+                                let already_queued = self.spn_queued_urls.contains(&url);
+                                WaybackPill {
+                                    url,
+                                    is_dead: false,
+                                    avail_text: if already_queued {
+                                        "Archive job already queued...".into()
+                                    } else {
+                                        "Checking Wayback Machine...".into()
+                                    },
+                                    avail_color: StatusColor::Gray,
+                                    button_text: if already_queued {
+                                        "Queued...".into()
+                                    } else {
+                                        "Archive Now".into()
+                                    },
+                                    button_enabled: !already_queued,
+                                    archive_url: None,
+                                }
                             })
                             .collect();
                     }
@@ -1183,6 +1271,9 @@ impl ArchiverApp {
                         avail_color,
                         archive_url,
                     } => {
+                        if button_enabled || button_text == "Saved!" {
+                            self.spn_queued_urls.remove(&url);
+                        }
                         if let Some(p) = self.wayback_pills.iter_mut().find(|p| p.url == url) {
                             p.button_text = button_text;
                             p.button_enabled = button_enabled;
@@ -1197,7 +1288,12 @@ impl ArchiverApp {
                             }
                         }
                     }
-                    WaybackPillEvent::Status(s) => self.wayback_status = s,
+                    WaybackPillEvent::Status(s) => {
+                        if s == "Availability check complete." {
+                            self.wayback_fetching = false;
+                        }
+                        self.wayback_status = s;
+                    }
                 },
                 AppEvent::MetaJobProgress { done, total, status } => {
                     self.meta_prog_done = done;
@@ -1241,7 +1337,8 @@ impl ArchiverApp {
                     was_stopped,
                 } => {
                     self.meta_cancel = None;
-                    let mut st = format!("Completed: {success_count} updated");
+                    let label = self.meta_job_label;
+                    let mut st = format!("{label} completed: {success_count} succeeded");
                     if fail_count > 0 {
                         st.push_str(&format!(", {fail_count} failed"));
                     }
@@ -1250,18 +1347,21 @@ impl ArchiverApp {
                     }
                     self.meta_status = st;
                     let mut detail = format!(
-                        "Bulk update finished!\n\nSuccessfully updated: {success_count}\nFailed: {fail_count}"
+                        "{label} finished!\n\nSucceeded: {success_count}\nFailed: {fail_count}"
                     );
                     if was_stopped {
                         detail.push_str("\n\nThe process was stopped early by user request.");
                     }
                     self.dialogs.push_back(DialogKind::Info {
-                        title: "Bulk Update Complete".into(),
+                        title: format!("{label} Complete"),
                         message: detail,
                     });
                 }
                 AppEvent::UpdateBadge(text) => self.update_btn_text = text,
-                AppEvent::IaStatusUpdated(text) => self.ia_status_text = text,
+                AppEvent::IaStatusUpdated(text) => {
+                    self.ia_status_checking = false;
+                    self.ia_status_text = text;
+                }
                 AppEvent::PipelineProgress(text) => self.pipeline_progress = text,
                 AppEvent::AutoDeriveStatus(text) => self.auto_derive_status = text,
                 AppEvent::HistoryVerifyProgress(text) => self.history_status = text,
@@ -1275,11 +1375,18 @@ impl ArchiverApp {
                             let entry = format!("{title} ({url})");
                             if !self.settings.url_presets.contains(&entry) {
                                 self.settings.url_presets.push(entry.clone());
-                                self.settings.url = entry;
+                                if self.settings.url.trim() == url {
+                                    self.settings.url = entry;
+                                }
                                 let _ = self.settings.save(&self.paths);
                                 self.dialogs.push_back(DialogKind::Info {
                                     title: "Preset Saved".into(),
                                     message: format!("Saved: {title}"),
+                                });
+                            } else {
+                                self.dialogs.push_back(DialogKind::Info {
+                                    title: "Preset Exists".into(),
+                                    message: format!("Already saved: {title}"),
                                 });
                             }
                         }
@@ -1315,6 +1422,7 @@ impl ArchiverApp {
                 AppEvent::AlertFlash => self.flash_requested = true,
                 AppEvent::PipelineFinished => {
                     self.pipeline_running = false;
+                    self.pipeline_stopping = false;
                     self.pipeline_paused = false;
                     self.pipeline_control = None;
                     self.pipeline_progress = "-/- for channel/playlist".into();
@@ -1330,9 +1438,11 @@ impl ArchiverApp {
                     match res {
                         Ok((new_creds, email)) => {
                             self.creds = new_creds;
-                            if !email.is_empty() {
-                                self.settings.ia_uploader_email = email;
-                                let _ = self.settings.save(&self.paths);
+                            // Always sync uploader email (empty clears stale previous account hint).
+                            self.settings.ia_uploader_email = email;
+                            let _ = self.settings.save(&self.paths);
+                            if self.settings.auto_derive {
+                                self.toggle_auto_derive_engine();
                             }
                             self.ia_setup.open = false;
                             self.dialogs.push_back(DialogKind::Info {
@@ -1788,6 +1898,7 @@ impl eframe::App for ArchiverApp {
         if let Some(ref c) = self.auto_derive_cancel {
             c.cancel();
         }
+        self.wayback_fetch_cancel.cancel();
         self.spn_cancel.cancel();
     }
 }

@@ -114,7 +114,13 @@ pub fn load_metadata_cache(path: &Path) -> MetadataCache {
         return MetadataCache::new();
     };
     let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-    serde_json::from_str::<MetadataCache>(trimmed).unwrap_or_default()
+    match serde_json::from_str::<MetadataCache>(trimmed) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            let _ = fs::copy(path, path.with_extension("json.corrupt.bak"));
+            MetadataCache::new()
+        }
+    }
 }
 
 pub fn save_metadata_cache(path: &Path, cache: &MetadataCache) -> std::io::Result<()> {
@@ -189,11 +195,20 @@ pub fn build_table_items(cache: &MetadataCache, history_path: &Path) -> Vec<Meta
             .unwrap_or_else(|| cached.date.clone());
         let mut timestamp = hist.map(|h| h.1).unwrap_or(0.0);
         if timestamp == 0.0 && !date.is_empty() {
-            let slice: String = date.chars().take(19).collect();
+            let s = date.trim().replace('T', " ").replace('Z', "");
+            let slice: String = s.chars().take(19).collect();
             if let Ok(dt) = NaiveDateTime::parse_from_str(&slice, "%Y-%m-%d %H:%M:%S")
-                && let Some(loc) = Local.from_local_datetime(&dt).single() {
-                    timestamp = loc.timestamp() as f64;
-                }
+                && let Some(loc) = Local.from_local_datetime(&dt).earliest()
+            {
+                timestamp = loc.timestamp() as f64;
+            } else if let Ok(d) = chrono::NaiveDate::parse_from_str(
+                s.chars().take(10).collect::<String>().as_str(),
+                "%Y-%m-%d",
+            ) && let Some(dt) = d.and_hms_opt(0, 0, 0)
+                && let Some(loc) = Local.from_local_datetime(&dt).earliest()
+            {
+                timestamp = loc.timestamp() as f64;
+            }
         }
         let source = if !cached.source.is_empty() {
             cached.source.clone()

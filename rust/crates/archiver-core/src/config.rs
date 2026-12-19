@@ -134,7 +134,7 @@ impl AppPaths {
 }
 
 fn is_dir_writable(dir: &Path) -> bool {
-    let probe = dir.join(".archiver_write_probe");
+    let probe = dir.join(format!(".archiver_write_probe_{}", std::process::id()));
     match fs::OpenOptions::new().write(true).create(true).truncate(true).open(&probe) {
         Ok(_) => {
             let _ = fs::remove_file(&probe);
@@ -290,7 +290,13 @@ impl AppSettings {
         let p = paths.settings_path();
         let mut s = if let Ok(raw) = fs::read_to_string(&p) {
             let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-            serde_json::from_str::<AppSettings>(trimmed).unwrap_or_default()
+            match serde_json::from_str::<AppSettings>(trimmed) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    let _ = fs::copy(&p, p.with_extension("json.corrupt.bak"));
+                    AppSettings::default()
+                }
+            }
         } else {
             AppSettings::default()
         };
@@ -324,7 +330,9 @@ impl AppSettings {
 
     pub fn save(&self, paths: &AppPaths) -> std::io::Result<()> {
         let p = paths.settings_path();
-        if let Some(parent) = p.parent() {
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
             fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(self)
@@ -365,8 +373,11 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 pub fn extract_url_from_preset(raw: &str) -> String {
     static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"\(([^)]+)\)\s*$").unwrap());
+    let re = RE.get_or_init(|| Regex::new(r"\((https?://[^)]+)\)\s*$").unwrap());
     let trimmed = raw.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return trimmed.to_string();
+    }
     if let Some(caps) = re.captures(trimmed) {
         caps[1].to_string()
     } else {
@@ -375,8 +386,13 @@ pub fn extract_url_from_preset(raw: &str) -> String {
 }
 
 pub fn is_channel_content_type_eligible(raw_url_or_preset: &str) -> bool {
-    let url = extract_url_from_preset(raw_url_or_preset);
-    !(url.contains("playlist?list=") || url.contains("watch?v=") || url.contains("youtu.be/"))
+    let url = extract_url_from_preset(raw_url_or_preset).to_lowercase();
+    !(url.contains("playlist?list=")
+        || url.contains("watch?v=")
+        || url.contains("&v=")
+        || url.contains("youtu.be/")
+        || url.contains("/shorts/")
+        || url.contains("/live/"))
 }
 
 /// Applies YouTube channel tab suffix (`/videos`, `/streams`, `/shorts`) while preserving query params.
@@ -391,7 +407,7 @@ pub fn apply_content_type_to_url(url: &str, content_type: &str) -> String {
         return url.to_string();
     }
     static TAB_RE: OnceLock<Regex> = OnceLock::new();
-    let re = TAB_RE.get_or_init(|| Regex::new(r"(?i)/(videos|shorts|streams|live)$").unwrap());
+    let re = TAB_RE.get_or_init(|| Regex::new(r"(?i)/(videos|shorts|streams|live)/?$").unwrap());
     if let Ok(mut parsed) = reqwest::Url::parse(url) {
         let trimmed = re.replace(parsed.path(), "");
         let base = trimmed.trim_end_matches('/');
@@ -501,10 +517,8 @@ impl IaCredentials {
 /// 4. `~/.config/ia.ini`
 /// 5. `~/.ia`
 pub fn resolve_ia_config_path() -> PathBuf {
-    let mut candidates = Vec::new();
-    let env_file = std::env::var("IA_CONFIG_FILE").ok().filter(|s| !s.trim().is_empty());
-    if let Some(ref f) = env_file {
-        candidates.push(PathBuf::from(f));
+    if let Some(env_file) = std::env::var("IA_CONFIG_FILE").ok().filter(|s| !s.trim().is_empty()) {
+        return PathBuf::from(env_file.trim());
     }
     let home = directories::BaseDirs::new()
         .map(|b| b.home_dir().to_path_buf())
@@ -517,16 +531,12 @@ pub fn resolve_ia_config_path() -> PathBuf {
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| home.join(".config"));
     let xdg_file = xdg_base.join("internetarchive").join("ia.ini");
-    candidates.push(xdg_file.clone());
-    candidates.push(home.join(".config").join("ia.ini"));
-    candidates.push(home.join(".ia"));
-
-    for c in candidates {
+    for c in [xdg_file.clone(), home.join(".config").join("ia.ini"), home.join(".ia")] {
         if c.is_file() {
             return c;
         }
     }
-    env_file.map(PathBuf::from).unwrap_or(xdg_file)
+    xdg_file
 }
 
 pub fn load_ia_credentials_from(path: &Path) -> IaCredentials {
@@ -567,7 +577,13 @@ pub fn load_ia_credentials() -> IaCredentials {
 /// Merges credentials into an existing `ia.ini` while preserving unknown sections & keys.
 pub fn write_ia_credentials_to(path: &Path, creds: &IaCredentials) -> Result<(), IaConfigError> {
     let mut conf = if path.is_file() {
-        ini::Ini::load_from_file_noescape(path).unwrap_or_default()
+        match ini::Ini::load_from_file_noescape(path) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                let _ = fs::copy(path, path.with_extension("ini.corrupt.bak"));
+                ini::Ini::new()
+            }
+        }
     } else {
         ini::Ini::new()
     };
@@ -591,10 +607,14 @@ pub fn write_ia_credentials_to(path: &Path, creds: &IaCredentials) -> Result<(),
             .set("screenname", creds.screenname.trim());
     }
 
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
-    conf.write_to_file_policy(path, ini::EscapePolicy::Nothing)?;
+    let mut buf = Vec::new();
+    conf.write_to_policy(&mut buf, ini::EscapePolicy::Nothing)?;
+    atomic_write(path, &buf)?;
     Ok(())
 }
 
