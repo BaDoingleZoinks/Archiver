@@ -47,6 +47,8 @@ Thumbs.db
 
 # Maintainer scripts (not distributed to users)
 publish_build.bat
+publish_rust_build.bat
+publish_rust_build.ps1
 
 archive.txt
 test_archive_ledger.txt
